@@ -6,6 +6,7 @@ use portalium\base\Event;
 use portalium\auth\components\AuthLogListener;
 use portalium\auth\components\RegistrationRequirements;
 use portalium\auth\components\TriggerActions;
+use portalium\user\Module as UserModule;
 
 class Module extends \portalium\base\Module
 {
@@ -61,16 +62,10 @@ class Module extends \portalium\base\Module
         return parent::coreT('auth', $message, $params);
     }
 
-    /* 
-        public function registerEvents()
-        {
-            Event::on($this::className(), UserModule::EVENT_USER_DELETE_BEFORE, [new TriggerActions(), 'onUserDeleteBefore']);
-        } 
-    */
-
     public function registerEvents()
     {
         AuthLogListener::register();
         RegistrationRequirements::register();
+        Event::on($this::className(), UserModule::EVENT_USER_DELETE_BEFORE, [new TriggerActions(), 'onUserDeleteBefore']);
     }
 }

@@ -12,8 +12,11 @@ use yii\web\Response;
 use portalium\auth\models\LoginForm;
 use portalium\auth\models\SignupForm;
 use portalium\user\models\User;
+use portalium\user\components\UserDeleter;
+use portalium\user\components\UserDeleteException;
 use portalium\auth\components\OAuthClient;
 use portalium\auth\components\AppleJWTHelper;
+use portalium\auth\components\AppleTokenRevoker;
 use portalium\auth\components\AccountStatus;
 use portalium\auth\components\AuthLogger;
 use portalium\auth\models\AuthLog;
@@ -31,7 +34,7 @@ use portalium\helpers\RestHelper;
 
 #[Doc\Tag('Authentication', 'Sign in, sign up and password reset. These endpoints need no token; a successful sign-in returns one in `user.access_token`.')]
 #[Doc\Operation(
-    action: ['login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'request-password-reset', 'reset-password'],
+    action: ['login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account', 'request-password-reset', 'reset-password'],
     audience: Doc\Operation::PUBLIC,
     method: 'POST',
 )]
@@ -105,7 +108,7 @@ class DefaultController extends Controller
         // profile: Bearer API key authentication; the `novavision login` CLI uses this
         $behaviors['authenticator'] = [
             'class' => HttpBearerAuth::class,
-            'only' => ['profile', 'connect', 'disconnect'],
+            'only' => ['profile', 'connect', 'disconnect', 'delete-account'],
         ];
         // The CORS preflight (OPTIONS) must be answered before authentication runs
         $behaviors = ['corsFilter' => $behaviors['corsFilter']] + $behaviors;
@@ -428,6 +431,7 @@ class DefaultController extends Controller
     #[Doc\Response(200, 'The user.', fields: ['success' => 'boolean', 'user' => [
         'id' => 'integer', 'email' => 'string', 'username' => 'string', 'first_name' => 'string?', 'last_name' => 'string?',
         'created_at' => 'string', 'updated_at' => 'string',
+        'linked_providers' => 'array - Linked sign-in providers (`google`, `apple`); with `apple`, account deletion asks Apple for a fresh code',
     ]])]
     public function actionProfile()
     {
@@ -451,8 +455,86 @@ class DefaultController extends Controller
                 'last_name' => $user->last_name,
                 'created_at' => $user->date_create,
                 'updated_at' => $user->date_update,
+                'linked_providers' => array_keys(OAuthLink::identities((int) $user->id_user)),
             ]
         ];
+    }
+
+    /**
+     * The signed-in user permanently deletes their own account (in-app account deletion, required by the app
+     * stores; usable by any client). The user and their records in every module are deleted in one transaction
+     * through UserDeleter; nothing is transferred. If a module refuses (e.g. the user owns a workspace that has
+     * other members) nothing changes and the reason is returned.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Delete my account',
+        description: 'Signed in (Bearer). Permanently deletes the account and the user\'s data in every module; this cannot be undone and the '
+            . 'access token stops working. Ask the user to confirm first and send `confirm: true`. Works the same for accounts created with a '
+            . 'password, Google or Apple. If the data cannot be deleted as is (e.g. the user owns a workspace that has other members) the '
+            . 'answer is 422 with the reason and nothing is deleted. If Apple is linked to the account, first run Sign in with Apple again and send '
+            . 'its `authorizationCode` as `apple_authorization_code` (valid for about 5 minutes): the app\'s Apple tokens are then revoked, as '
+            . 'Apple requires. A failed revoke does not stop the deletion; `apple_revoked` tells the result.',
+    )]
+    #[Doc\Body(fields: [
+        'confirm' => 'boolean - Must be true',
+        'apple_authorization_code' => 'string? - Fresh authorization code from Sign in with Apple; only when Apple is linked',
+    ], required: ['confirm'])]
+    #[Doc\Response(200, 'Account deleted.', fields: [
+        'success' => 'boolean',
+        'message' => 'string',
+        'apple_revoked' => 'boolean? - Only when Apple was linked: whether Apple confirmed revoking the tokens',
+    ])]
+    #[Doc\Response(400, 'confirm missing or not true.', fields: self::DOC_DONE)]
+    #[Doc\Response(401, 'Not signed in.', fields: self::DOC_DONE)]
+    #[Doc\Response(422, 'The account cannot be deleted as is; the message says why (can be shown as is).', fields: self::DOC_DONE)]
+    #[Doc\Response(500, 'Unexpected error; nothing was deleted.', fields: self::DOC_DONE)]
+    public function actionDeleteAccount()
+    {
+        if (Yii::$app->user->isGuest) {
+            Yii::$app->response->statusCode = 401;
+            return ['success' => false, 'message' => 'Authentication required'];
+        }
+
+        $confirm = Yii::$app->request->getBodyParam('confirm');
+        if (!in_array($confirm, [true, 1, '1', 'true'], true)) {
+            Yii::$app->response->statusCode = 400;
+            return ['success' => false, 'message' => Module::t('To delete your account, send confirm: true.')];
+        }
+
+        $user = Yii::$app->user->identity;
+        $idUser = (int) $user->id_user;
+        $username = (string) $user->username;
+        $appleLinked = isset(OAuthLink::identities($idUser)[OAuthLink::APPLE]);
+        $appleCode = trim((string) Yii::$app->request->getBodyParam('apple_authorization_code', ''));
+
+        try {
+            UserDeleter::delete($idUser, array_keys(UserDeleter::handlerModules()), null, true);
+        } catch (UserDeleteException $e) {
+            Yii::$app->response->statusCode = 422;
+            return ['success' => false, 'message' => $e->getMessage()];
+        } catch (\Throwable $e) {
+            Yii::error('Account delete failed for user ' . $idUser . ': ' . $e->getMessage() . "\n" . $e->getTraceAsString(), __METHOD__);
+            Yii::$app->response->statusCode = 500;
+            return ['success' => false, 'message' => Module::t('Your account could not be deleted. Please try again later.')];
+        }
+
+        AuthLogger::record(AuthLog::EVENT_ACCOUNT_DELETE, [
+            'method' => null,
+            'id_user' => $idUser,
+            'username' => $username,
+        ]);
+
+        $response = ['success' => true, 'message' => Module::t('Your account and its data have been deleted.')];
+        if ($appleLinked) {
+            if ($appleCode === '') {
+                Yii::warning('Account ' . $idUser . ' deleted without apple_authorization_code; Apple tokens not revoked', __METHOD__);
+            }
+            $response['apple_revoked'] = $appleCode !== '' && AppleTokenRevoker::revoke($appleCode);
+        }
+
+        return $response;
     }
 
     /**
