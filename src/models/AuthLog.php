@@ -36,6 +36,7 @@ class AuthLog extends ActiveRecord
     public const EVENT_PASSWORD_RESET_REQUEST = 'password_reset_request';
     public const EVENT_OAUTH_GRANT = 'oauth_grant';
     public const EVENT_SESSION_END = 'session_end';
+    public const EVENT_ACCOUNT_DELETE = 'account_delete';
 
     public const RESULT_OK = 'ok';
     public const RESULT_ERROR = 'error';
@@ -78,6 +79,7 @@ class AuthLog extends ActiveRecord
             self::EVENT_PASSWORD_RESET_REQUEST => 'Password reset requested',
             self::EVENT_OAUTH_GRANT => 'App access granted',
             self::EVENT_SESSION_END => 'Session ended',
+            self::EVENT_ACCOUNT_DELETE => 'Account deleted',
         ];
     }
 
