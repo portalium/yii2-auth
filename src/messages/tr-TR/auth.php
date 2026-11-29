@@ -143,7 +143,10 @@ return [
     'Failed Logins From One Address Before Lock' => 'Bir adresten kilitlenmeden önceki hatalı giriş sayısı',
     'Session ended' => 'Oturum kapatıldı',
     'Account deleted' => 'Hesap silindi',
-    'Your account and its data have been deleted.' => 'Hesabınız ve verileriniz silindi.',
+    'Your account has been deleted.' => 'Hesabınız silindi.',
+    'Could not delete {name}.' => '{name} silinemedi.',
+    'Confirm your identity to delete your account: send your password, or sign in with Google or Apple again.'
+        => 'Hesabınızı silmek için kimliğinizi doğrulayın: şifrenizi gönderin ya da Google veya Apple ile yeniden giriş yapın.',
     'To delete your account, send confirm: true.' => 'Hesabınızı silmek için confirm: true gönderin.',
     'Your account could not be deleted. Please try again later.' => 'Hesabınız silinemedi. Lütfen daha sonra tekrar deneyin.',
     'Signed in on another device' => 'Başka cihazdan giriş yapıldı',

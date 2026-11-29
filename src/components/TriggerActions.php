@@ -13,11 +13,6 @@ use yii\base\BaseObject;
 
 class TriggerActions extends BaseObject
 {
-    public function init()
-    {
-        parent::init();
-    }
-
     /**
      * Sessions, session limit, sign-up source and OAuth codes describe the person, so they are deleted for both
      * actions. A sign-in provider (SSO) belongs to its workspace: on transfer it goes to the chosen user; on delete it
@@ -29,14 +24,7 @@ class TriggerActions extends BaseObject
     {
         [$idUser, $action, $defaultUser] = UserDataHandler::payload($event);
 
-        foreach ([
-            AuthSession::tableName(),
-            '{{%' . Module::$tablePrefix . 'session_limit}}',
-            SignupSource::table(),
-            '{{%' . Module::$tablePrefix . 'oauth_code}}',
-        ] as $table) {
-            UserDataHandler::applyTable(UserDataHandler::ACTION_DELETE, $table, $idUser, null);
-        }
+        $this->deletePersonalRows($idUser);
 
         if (Yii::$app->db->getTableSchema(AuthProvider::tableName(), true) === null) {
             return;
@@ -53,5 +41,31 @@ class TriggerActions extends BaseObject
             }
         }
         AuthProvider::updateAll(['id_user' => null], ['id_user' => $idUser]);
+    }
+
+    /**
+     * In-app account deletion (the account row is kept): nothing may sign in to it again, so the linked Google/Apple
+     * identities are deleted too; with a real delete they go through their foreign key. A sign-in provider the user
+     * set up keeps pointing at the row, like the rest of the workspace's records.
+     */
+    public function onUserAnonymizeBefore($event)
+    {
+        $idUser = (int) $event->payload['id'];
+
+        $this->deletePersonalRows($idUser);
+        UserDataHandler::applyTable(UserDataHandler::ACTION_DELETE, '{{%' . Module::$tablePrefix . 'oauth_identity}}', $idUser, null);
+    }
+
+    private function deletePersonalRows(int $idUser): void
+    {
+        $tables = [
+            AuthSession::tableName(),
+            '{{%' . Module::$tablePrefix . 'session_limit}}',
+            SignupSource::table(),
+            '{{%' . Module::$tablePrefix . 'oauth_code}}',
+        ];
+        foreach ($tables as $table) {
+            UserDataHandler::applyTable(UserDataHandler::ACTION_DELETE, $table, $idUser, null);
+        }
     }
 }

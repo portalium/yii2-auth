@@ -67,5 +67,6 @@ class Module extends \portalium\base\Module
         AuthLogListener::register();
         RegistrationRequirements::register();
         Event::on($this::className(), UserModule::EVENT_USER_DELETE_BEFORE, [new TriggerActions(), 'onUserDeleteBefore']);
+        Event::on($this::className(), UserModule::EVENT_USER_ANONYMIZE_BEFORE, [new TriggerActions(), 'onUserAnonymizeBefore']);
     }
 }

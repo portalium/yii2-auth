@@ -19,9 +19,10 @@ class AppleTokenRevoker
     private const TIMEOUT = 10;
 
     /**
+     * @param Client|null $client the HTTP client to use; tests pass one that does not reach Apple
      * @return bool true when Apple confirmed the revocation; failures are logged, never thrown
      */
-    public static function revoke(string $authorizationCode): bool
+    public static function revoke(string $authorizationCode, ?Client $client = null): bool
     {
         try {
             $clientId = (string) Yii::$app->setting->getValue('auth::appleClientId');
@@ -33,7 +34,7 @@ class AppleTokenRevoker
             ]);
             $clientSecret = $helper->createClientSecret();
 
-            $client = new Client();
+            $client = $client ?? new Client();
             $tokens = $client->createRequest()
                 ->setMethod('POST')
                 ->setUrl(self::TOKEN_URL)

@@ -17,6 +17,8 @@ use portalium\user\components\UserDeleteException;
 use portalium\auth\components\OAuthClient;
 use portalium\auth\components\AppleJWTHelper;
 use portalium\auth\components\AppleTokenRevoker;
+use portalium\auth\components\ProviderAccount;
+use portalium\auth\components\LoginThrottle;
 use portalium\auth\components\AccountStatus;
 use portalium\auth\components\AuthLogger;
 use portalium\auth\models\AuthLog;
@@ -34,7 +36,10 @@ use portalium\helpers\RestHelper;
 
 #[Doc\Tag('Authentication', 'Sign in, sign up and password reset. These endpoints need no token; a successful sign-in returns one in `user.access_token`.')]
 #[Doc\Operation(
-    action: ['login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account', 'request-password-reset', 'reset-password'],
+    action: [
+        'login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account',
+        'request-password-reset', 'reset-password',
+    ],
     audience: Doc\Operation::PUBLIC,
     method: 'POST',
 )]
@@ -462,23 +467,29 @@ class DefaultController extends Controller
 
     /**
      * The signed-in user permanently deletes their own account (in-app account deletion, required by the app
-     * stores; usable by any client). The user and their records in every module are deleted in one transaction
-     * through UserDeleter; nothing is transferred. If a module refuses (e.g. the user owns a workspace that has
-     * other members) nothing changes and the reason is returned.
+     * stores; usable by any client). The account is emptied and closed through UserDeleter::anonymize: sign-in data,
+     * memberships and other personal records are deleted in one transaction, while the work left in workspaces stays.
+     * The access token alone is not enough: the user proves who they are again with the password or a fresh
+     * Google/Apple ID token.
      *
      * @return array
      */
     #[Doc\Operation(
         summary: 'Delete my account',
-        description: 'Signed in (Bearer). Permanently deletes the account and the user\'s data in every module; this cannot be undone and the '
-            . 'access token stops working. Ask the user to confirm first and send `confirm: true`. Works the same for accounts created with a '
-            . 'password, Google or Apple. If the data cannot be deleted as is (e.g. the user owns a workspace that has other members) the '
-            . 'answer is 422 with the reason and nothing is deleted. If Apple is linked to the account, first run Sign in with Apple again and send '
-            . 'its `authorizationCode` as `apple_authorization_code` (valid for about 5 minutes): the app\'s Apple tokens are then revoked, as '
-            . 'Apple requires. A failed revoke does not stop the deletion; `apple_revoked` tells the result.',
+        description: 'Signed in (Bearer). Permanently closes the account: name, email, phone, sign-in methods, sessions, workspace '
+            . 'memberships and roles are deleted and the access token stops working; this cannot be undone. Apps, datasets and other work '
+            . 'the user created in workspaces are not deleted. Ask the user to confirm first and send `confirm: true`, together with a proof '
+            . 'of identity: `password`, or `provider` and a fresh `id_token` of a Google/Apple identity linked to the account. If the user '
+            . 'owns a workspace that has other members the answer is 422 with the reason and nothing changes. If Apple is linked, also send '
+            . 'the `authorizationCode` of the fresh Sign in with Apple as `apple_authorization_code` (valid for about 5 minutes): the '
+            . 'app\'s Apple tokens are then revoked, as Apple requires. A failed revoke does not stop the deletion; `apple_revoked` '
+            . 'tells the result.',
     )]
     #[Doc\Body(fields: [
         'confirm' => 'boolean - Must be true',
+        'password' => 'string? - The account password; or send provider and id_token',
+        'provider' => 'enum:google,apple? - With id_token, instead of password',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
         'apple_authorization_code' => 'string? - Fresh authorization code from Sign in with Apple; only when Apple is linked',
     ], required: ['confirm'])]
     #[Doc\Response(200, 'Account deleted.', fields: [
@@ -488,15 +499,11 @@ class DefaultController extends Controller
     ])]
     #[Doc\Response(400, 'confirm missing or not true.', fields: self::DOC_DONE)]
     #[Doc\Response(401, 'Not signed in.', fields: self::DOC_DONE)]
+    #[Doc\Response(403, 'Identity not confirmed: password or ID token missing or wrong.', fields: self::DOC_DONE)]
     #[Doc\Response(422, 'The account cannot be deleted as is; the message says why (can be shown as is).', fields: self::DOC_DONE)]
     #[Doc\Response(500, 'Unexpected error; nothing was deleted.', fields: self::DOC_DONE)]
     public function actionDeleteAccount()
     {
-        if (Yii::$app->user->isGuest) {
-            Yii::$app->response->statusCode = 401;
-            return ['success' => false, 'message' => 'Authentication required'];
-        }
-
         $confirm = Yii::$app->request->getBodyParam('confirm');
         if (!in_array($confirm, [true, 1, '1', 'true'], true)) {
             Yii::$app->response->statusCode = 400;
@@ -506,11 +513,26 @@ class DefaultController extends Controller
         $user = Yii::$app->user->identity;
         $idUser = (int) $user->id_user;
         $username = (string) $user->username;
+        if (!$this->identityConfirmed($user)) {
+            AuthLogger::record(AuthLog::EVENT_ACCOUNT_DELETE, [
+                'result' => AuthLog::RESULT_ERROR,
+                'method' => null,
+                'reason' => 'identity_not_confirmed',
+                'id_user' => $idUser,
+                'username' => $username,
+            ]);
+            Yii::$app->response->statusCode = 403;
+            return [
+                'success' => false,
+                'message' => Module::t('Confirm your identity to delete your account: send your password, or sign in with Google or Apple again.'),
+            ];
+        }
+
         $appleLinked = isset(OAuthLink::identities($idUser)[OAuthLink::APPLE]);
         $appleCode = trim((string) Yii::$app->request->getBodyParam('apple_authorization_code', ''));
 
         try {
-            UserDeleter::delete($idUser, array_keys(UserDeleter::handlerModules()), null, true);
+            UserDeleter::anonymize($idUser);
         } catch (UserDeleteException $e) {
             Yii::$app->response->statusCode = 422;
             return ['success' => false, 'message' => $e->getMessage()];
@@ -526,7 +548,7 @@ class DefaultController extends Controller
             'username' => $username,
         ]);
 
-        $response = ['success' => true, 'message' => Module::t('Your account and its data have been deleted.')];
+        $response = ['success' => true, 'message' => Module::t('Your account has been deleted.')];
         if ($appleLinked) {
             if ($appleCode === '') {
                 Yii::warning('Account ' . $idUser . ' deleted without apple_authorization_code; Apple tokens not revoked', __METHOD__);
@@ -535,6 +557,61 @@ class DefaultController extends Controller
         }
 
         return $response;
+    }
+
+    /**
+     * Whether the request proves again who the signed-in user is: the account password, or a fresh ID token of a
+     * Google/Apple identity that is linked to this account.
+     */
+    private function identityConfirmed(User $user): bool
+    {
+        $request = Yii::$app->request;
+        $password = (string) $request->getBodyParam('password', '');
+        if ($password !== '') {
+            return $this->passwordConfirmed($user, $password);
+        }
+
+        $provider = (string) $request->getBodyParam('provider', '');
+        $idToken = (string) $request->getBodyParam('id_token', '');
+        if (!in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true) || $idToken === '') {
+            return false;
+        }
+        try {
+            $userData = $provider === OAuthLink::GOOGLE ? $this->verifyGoogleIdToken($idToken) : $this->processAppleIdToken($idToken, null, false);
+        } catch (\Throwable $e) {
+            Yii::error('Account delete identity check failed: ' . $e->getMessage(), 'oauth');
+            $userData = false;
+        }
+        $identity = $userData ? OAuthLink::identityOf($userData) : null;
+        $linked = OAuthLink::identities((int) $user->id_user)[$provider]['provider_id'] ?? null;
+
+        return $identity !== null && $identity[0] === $provider && $linked !== null && hash_equals((string) $linked, $identity[1]);
+    }
+
+    /**
+     * The password check of account deletion, behind the same lock as login (LoginThrottle): guessing here locks
+     * the account exactly as guessing at the login does.
+     */
+    private function passwordConfirmed(User $user, string $password): bool
+    {
+        $name = (string) $user->username;
+        $ip = LoginThrottle::requestIp();
+        if (LoginThrottle::lockedFor($name, $user, $ip) > 0 || !LoginThrottle::reserve($name, $user, $ip)) {
+            AuthLogger::failed($name, $user, AuthLog::REASON_LOCKED, AuthLog::METHOD_PASSWORD);
+            return false;
+        }
+        try {
+            $valid = !ProviderAccount::corporateOnly($user) && $user->validatePassword($password);
+        } catch (\Throwable $e) {
+            $valid = false;
+        }
+        if (!$valid) {
+            AuthLogger::failed($name, $user, AuthLog::REASON_WRONG_PASSWORD, AuthLog::METHOD_PASSWORD);
+            return false;
+        }
+        LoginThrottle::succeeded($name, $user, $ip);
+
+        return true;
     }
 
     /**
