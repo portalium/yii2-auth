@@ -8,7 +8,7 @@ use portalium\auth\Module;
 /** @var string $boxGradient */
 
 $_featureDefaults = [
-    1 => ['icon' => 'feature-portalium.svg', 'title' => Module::t('Vision To Insight'), 'desc' => Module::t('Transform your business.')],
+    1 => ['icon' => 'feature-vision.svg', 'title' => Module::t('Vision To Insight'), 'desc' => Module::t('Transform your business.')],
     2 => ['icon' => 'feature-ai.svg', 'title' => Module::t('Real-Time AI'), 'desc' => Module::t('Start operational intelligence.')],
     3 => ['icon' => 'feature-data.svg', 'title' => Module::t('Data To Action'), 'desc' => Module::t('Fast, reliable, and at scale.')],
     4 => ['icon' => 'feature-productivity.svg', 'title' => Module::t('Increase Productivity'), 'desc' => Module::t('One platform for real world.')],

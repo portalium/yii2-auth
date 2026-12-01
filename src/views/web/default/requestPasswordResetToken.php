@@ -92,7 +92,7 @@ $boxGradient = "linear-gradient(135deg, {$color1} 0%, {$color2} 100%)";
             <?= Html::submitButton(Module::t('Send Reset Link'), [
                 'class' => 'btn bg-white border border-2 border-success text-dark fw-bold w-100 mb-2',
                 'name' => 'reset-button',
-                'style' => 'border-radius: 0.375rem; padding: 0.7rem 1rem; font-size: 1rem;',
+                'style' => 'border-radius: 0.375rem; padding: 0.7rem 1rem; font-size: var(--nv-text-base, 13px);',
             ]) ?>
             <?php ActiveForm::end(); ?>
             <p class="auth-sl-footer-text mb-0">

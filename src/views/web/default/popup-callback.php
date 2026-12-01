@@ -17,7 +17,7 @@ $this->title = 'OAuth Login Callback';
     <title><?= $this->title ?></title>
     <style>
         body {
-            font-family: Arial, sans-serif;
+            font-family: var(--bs-body-font-family, system-ui, sans-serif);
             text-align: center;
             padding: 50px;
             background-color: #f5f5f5;
@@ -32,12 +32,12 @@ $this->title = 'OAuth Login Callback';
         }
 
         .message {
-            font-size: 18px;
+            font-size: var(--nv-text-xl, 18px);
             margin: 20px 0;
         }
 
         .loading {
-            font-size: 14px;
+            font-size: var(--nv-text-md, 14px);
             color: #6c757d;
         }
     </style>
