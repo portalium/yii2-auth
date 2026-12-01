@@ -300,17 +300,24 @@ class SignupForm extends Model
 
         if ($user->save()) {
             if ($verify) {
+                $sent = false;
                 try {
-                    if ($this->sendEmail($user)) {
-                        Yii::$app->trigger(Module::EVENT_ON_SIGNUP, new Event(['payload' => $user]));
-                        Yii::$app->session->setFlash('success', 'Your registration has been successfully completed. Confirm the confirmation e-mail sent to your e-mail.');
-                        return $user;
-                    }
+                    $sent = (bool) $this->sendEmail($user);
                 } catch (Exception $e) {
-                    Yii::warning($e->getMessage());
-                    Yii::$app->session->addFlash('error', Module::t('SMTP error: Unable to send verification email. Please try again later.'));
-                    $user->delete();
+                    Yii::error('Verification email failed: ' . $e->getMessage(), __METHOD__);
                 }
+                Yii::$app->trigger(Module::EVENT_ON_SIGNUP, new Event(['payload' => $user]));
+                if ($sent) {
+                    Yii::$app->session->setFlash('success', 'Your registration has been successfully completed. Confirm the confirmation e-mail sent to your e-mail.');
+                    return $user;
+                }
+                // The account is kept on purpose (an administrator can activate it, or the user can ask for a new
+                // link); deleting it, or failing without saying so, made the retry end in "username already taken".
+                Yii::error('Verification email not sent, account kept: id_user=' . $user->getPrimaryKey(), __METHOD__);
+                $message = Module::t('Your account was created, but the verification email could not be sent. Please contact support.');
+                $this->addError('email', $message);
+                Yii::$app->session->addFlash('error', $message);
+                return null;
             } else {
                 Yii::warning('No email verification required');
                 Yii::$app->session->setFlash('success', 'Your registration has been successfully completed.');

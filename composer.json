@@ -18,7 +18,8 @@
 		"firebase/php-jwt": "dev-main",
         "google/apiclient": "^1.1",
 		"portalium/yii2-site": "*",
-		"portalium/yii2-user": "*"
+		"portalium/yii2-user": "*",
+		"portalium/yii2-notification": "*"
 	},
 	"suggest": {
 		"freedsx/ldap": "Needed only for LDAP / Active Directory identity providers (^0.9, plain PHP, no extension).",

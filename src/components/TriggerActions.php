@@ -14,8 +14,8 @@ use yii\base\BaseObject;
 class TriggerActions extends BaseObject
 {
     /**
-     * Sessions, session limit, sign-up source and OAuth codes describe the person, so they are deleted for both
-     * actions. A sign-in provider (SSO) belongs to its workspace: on transfer it goes to the chosen user; on delete it
+     * Sessions, session limit, sign-up source, OAuth codes and SMS verification codes describe the person, so they
+     * are deleted for both actions. A sign-in provider (SSO) belongs to its workspace: on transfer it goes to the chosen user; on delete it
      * goes with a workspace the user owns (the workspace module deletes that one) and otherwise stays without an owner.
      * auth_oauth_identity goes through its foreign key (CASCADE); auth_log is kept as the audit trail and is purged by
      * auth::log_retention_days.
@@ -63,6 +63,7 @@ class TriggerActions extends BaseObject
             '{{%' . Module::$tablePrefix . 'session_limit}}',
             SignupSource::table(),
             '{{%' . Module::$tablePrefix . 'oauth_code}}',
+            '{{%' . Module::$tablePrefix . 'sms_verification}}',
         ];
         foreach ($tables as $table) {
             UserDataHandler::applyTable(UserDataHandler::ACTION_DELETE, $table, $idUser, null);

@@ -26,6 +26,8 @@ use portalium\auth\components\OAuthClient;
 use portalium\auth\components\OAuthLink;
 use portalium\auth\components\OAuthLoginState;
 use portalium\auth\components\AppleJWTHelper;
+use portalium\auth\components\SmsVerificationService;
+use portalium\auth\models\SmsVerification;
 
 /**
  * Authentication controller for web interface
@@ -54,7 +56,8 @@ class DefaultController extends WebController
                 },
                 'rules' => [
                     [
-                        'actions' => ['logout', 'connect-google', 'connect-apple', 'disconnect'],
+                        'actions' => ['logout', 'connect-google', 'connect-apple', 'disconnect', 'request-sms-verification',
+                        'verify-sms-verification'],
                         'allow' => true,
                         'roles' => ['@'],
                     ],
@@ -373,6 +376,68 @@ class DefaultController extends WebController
 
         return $this->render('resendVerificationEmail', [
             'model' => $model
+        ]);
+    }
+
+    /**
+     * Ask for an SMS code for a phone number of the signed-in user. The profile page links here with ?tel_no=...
+     * to prefill the number; the number is stored only after the code is confirmed (actionVerifySmsVerification).
+     * The service requires a verified email and SMS to be enabled.
+     * @return string|\yii\web\Response
+     */
+    public function actionRequestSmsVerification()
+    {
+        $user = Yii::$app->user->identity;
+        $phone = trim((string) Yii::$app->request->get('tel_no', $user->tel_no ?? ''));
+
+        if (Yii::$app->request->isPost) {
+            $phone = trim((string) Yii::$app->request->post('tel_no', ''));
+            if ($phone !== '') {
+                $result = (new SmsVerificationService())->requestCode($phone);
+                if (!empty($result['success'])) {
+                    Yii::$app->session->setFlash('success', $result['message'] ?? Module::t('If the number is available, a verification code will be sent.'));
+                    if (($result['status'] ?? '') === 'already_verified') {
+                        return $this->redirect([self::PROFILE_ROUTE]);
+                    }
+                    return $this->redirect(['/auth/default/verify-sms-verification']);
+                }
+                Yii::$app->session->setFlash('error', $result['message'] ?? Module::t('The verification message could not be sent.'));
+            }
+        }
+
+        return $this->render('requestSmsVerification', [
+            'user' => $user,
+            'prefillPhone' => $phone,
+            'available' => SmsVerificationService::isAvailable(),
+        ]);
+    }
+
+    /**
+     * Enter the 6-digit SMS code; on success the number is saved on the signed-in user as verified.
+     * @return string|\yii\web\Response
+     */
+    public function actionVerifySmsVerification()
+    {
+        $user = Yii::$app->user->identity;
+
+        if (Yii::$app->request->isPost) {
+            $code = trim((string) Yii::$app->request->post('code', ''));
+            if ($code !== '') {
+                $result = (new SmsVerificationService())->verifyCode($code);
+                if (!empty($result['success'])) {
+                    Yii::$app->session->setFlash('success', $result['message'] ?? Module::t('Phone number verified successfully.'));
+                    return $this->redirect([self::PROFILE_ROUTE]);
+                }
+                Yii::$app->session->setFlash('error', $result['message'] ?? Module::t('The verification code is invalid or expired.'));
+            }
+        }
+
+        $verification = SmsVerification::findOne(['id_user' => $user->id_user]);
+        $pendingPhone = $verification ? ($verification->pending_phone ?: $verification->active_phone ?: null) : null;
+
+        return $this->render('verifySmsVerification', [
+            'user' => $user,
+            'pendingPhone' => $pendingPhone,
         ]);
     }
 
