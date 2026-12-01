@@ -5,11 +5,15 @@ namespace portalium\auth\models;
 use yii\base\Model;
 use yii\base\InvalidArgumentException;
 use portalium\auth\Module;
+use portalium\auth\components\LoginThrottle;
 use portalium\user\models\User;
 
 class ResetPasswordForm extends Model
 {
+    const SCENARIO_WEB = 'web';
+
     public $password;
+    public $password_confirm;
 
     private $_user;
 
@@ -29,14 +33,18 @@ class ResetPasswordForm extends Model
     {
         return [
             ['password', 'required'],
-            ['password', 'string', 'min' => 6],
+            ['password', 'string', 'min' => \portalium\user\components\PasswordPolicy::minLength(), 'max' => \portalium\user\components\PasswordPolicy::MAX_LENGTH],
+            ['password', \portalium\user\components\PasswordPolicy::class, 'userAttributes' => []],
+            ['password_confirm', 'required', 'on' => self::SCENARIO_WEB],
+            ['password_confirm', 'compare', 'compareAttribute' => 'password', 'on' => self::SCENARIO_WEB, 'message' => Module::t('Passwords do not match.')],
         ];
     }
 
     public function attributeLabels()
     {
         return [
-            'password' => Module::t('Password'),
+            'password' => Module::t('New Password'),
+            'password_confirm' => Module::t('Confirm New Password'),
         ];
     }
 
@@ -45,7 +53,11 @@ class ResetPasswordForm extends Model
         $user = $this->_user;
         $user->setPassword($this->password);
         $user->removePasswordResetToken();
+        if (!$user->save(false)) {
+            return false;
+        }
+        LoginThrottle::reset('', $user, LoginThrottle::requestIp());
 
-        return $user->save(false);
+        return true;
     }
 }

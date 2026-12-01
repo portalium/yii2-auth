@@ -12,18 +12,77 @@ use yii\web\Response;
 use portalium\auth\models\LoginForm;
 use portalium\auth\models\SignupForm;
 use portalium\user\models\User;
+use portalium\user\components\UserDeleter;
+use portalium\user\components\UserDeleteException;
 use portalium\auth\components\OAuthClient;
 use portalium\auth\components\AppleJWTHelper;
+use portalium\auth\components\AppleTokenRevoker;
+use portalium\auth\components\ProviderAccount;
+use portalium\auth\components\LoginThrottle;
 use portalium\auth\components\AccountStatus;
+use portalium\auth\components\AuthLogger;
+use portalium\auth\models\AuthLog;
 use portalium\auth\components\ApiAccess;
 use portalium\auth\components\OAuthAccount;
+use portalium\auth\components\OAuthLink;
+use portalium\auth\components\RegistrationRequirements;
+use portalium\auth\Module;
 use portalium\auth\models\PasswordResetRequestForm;
 use portalium\auth\models\ResetPasswordForm;
 use yii\base\InvalidParamException;
 use yii\rest\Controller;
+use portalium\openapi\attributes as Doc;
+use portalium\helpers\RestHelper;
 
+#[Doc\Tag('Authentication', 'Sign in, sign up and password reset. These endpoints need no token; a successful sign-in returns one in `user.access_token`.')]
+#[Doc\Operation(
+    action: [
+        'login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account',
+        'request-password-reset', 'reset-password',
+    ],
+    audience: Doc\Operation::PUBLIC,
+    method: 'POST',
+)]
 class DefaultController extends Controller
 {
+    /** API document shapes (portalium/yii2-openapi) */
+    private const DOC_USER = [
+        'id' => 'integer',
+        'email' => 'string',
+        'username' => 'string',
+        'first_name' => 'string?',
+        'last_name' => 'string?',
+        'access_token' => 'string - Only for an active, signed-in account; send it as `Authorization: Bearer <token>`',
+    ];
+    private const DOC_STATUS = 'enum:active,pending_approval,email_not_verified,inactive,api_login_disabled,api_signup_disabled,'
+        . 'provider_email_not_verified - Machine-readable result';
+    private const DOC_SIGNED_IN = [
+        'success' => 'boolean',
+        'status' => self::DOC_STATUS,
+        'message' => 'string - In the user\'s language; can be shown as is',
+        'approval_contact' => 'string? - Only with pending_approval: address to contact the administrator',
+        'is_new_user' => 'boolean - Google/Apple only',
+        'user' => self::DOC_USER,
+        'registration_required' => 'boolean - A required document is not accepted yet: show the "complete registration" step',
+        'registration_items' => 'array - {key, label, url, required, accepted} per document',
+    ];
+    private const DOC_REFUSED = [
+        'success' => 'boolean',
+        'status' => self::DOC_STATUS,
+        'message' => 'string',
+        'approval_contact' => 'string?',
+        'errors' => 'object - Field => messages',
+    ];
+    private const DOC_ACCOUNT_EXISTS = [
+        'success' => 'boolean',
+        'status' => 'enum:account_exists',
+        'message' => 'string - Sign in with the password, then link Google/Apple (`connect`)',
+        'is_new_user' => 'boolean',
+    ];
+    private const DOC_FAILED = ['success' => 'boolean', 'message' => 'string', 'errors' => 'object - Field => messages'];
+    private const DOC_KEY_ERRORS = ['key' => 'string', 'message' => 'string'];
+    private const DOC_DONE = ['success' => 'boolean', 'message' => 'string'];
+
     /**
      * API behaviors
      */
@@ -54,7 +113,7 @@ class DefaultController extends Controller
         // profile: Bearer API key authentication; the `novavision login` CLI uses this
         $behaviors['authenticator'] = [
             'class' => HttpBearerAuth::class,
-            'only' => ['profile'],
+            'only' => ['profile', 'connect', 'disconnect', 'delete-account'],
         ];
         // The CORS preflight (OPTIONS) must be answered before authentication runs
         $behaviors = ['corsFilter' => $behaviors['corsFilter']] + $behaviors;
@@ -73,6 +132,17 @@ class DefaultController extends Controller
      * 
      * @return array
      */
+    #[Doc\Operation(
+        summary: 'Sign in with username or email and password',
+        description: 'On success `status` is `active` and `user.access_token` is returned. An account that exists but is not active gets 403 with its '
+            . '`status` (e.g. '
+            . '`pending_approval`); no token is returned then.',
+    )]
+    #[Doc\Body(LoginForm::class, description: '`username` may also be the email address.')]
+    #[Doc\Response(200, 'Signed in.', fields: self::DOC_SIGNED_IN)]
+    #[Doc\Response(401, 'Wrong username or password.', fields: self::DOC_FAILED)]
+    #[Doc\Response(403, 'Account not active, or API sign-in disabled by the administrator.', fields: self::DOC_REFUSED)]
+    #[Doc\Response(429, 'Too many failed attempts from this address; locked for auth::lock_minutes.', fields: self::DOC_FAILED)]
     public function actionLogin()
     {
         if (!ApiAccess::loginAllowed()) {
@@ -86,9 +156,17 @@ class DefaultController extends Controller
                 'status' => AccountStatus::ACTIVE,
                 'message' => 'Login successful',
                 'user' => $this->userFields(Yii::$app->user->identity, true),
-            ];
+            ] + RegistrationRequirements::apiFields(Yii::$app->user->identity);
         }
 
+        if ($model->isLocked()) {
+            Yii::$app->response->statusCode = 429;
+            return [
+                'success' => false,
+                'message' => 'Too many failed attempts',
+                'errors' => $model->getErrors(),
+            ];
+        }
         if ($model->getAccountStatus() !== null) {
             Yii::$app->response->statusCode = 403;
             $message = (string) $model->getAccountMessage();
@@ -111,6 +189,16 @@ class DefaultController extends Controller
      *
      * @return array
      */
+    #[Doc\Operation(
+        summary: 'Sign up',
+        description: 'Depending on the site settings the new account is active at once (token returned) or `pending_approval` / `email_not_verified` (no '
+            . 'token). '
+            . 'Signing up with the address of an invitation (`invitation` = token from the invitation link) activates the account immediately.',
+    )]
+    #[Doc\Body(SignupForm::class, exclude: ['verifyCode'])]
+    #[Doc\Response(200, 'Account created.', fields: self::DOC_SIGNED_IN)]
+    #[Doc\Response(403, 'API sign-up disabled by the administrator.', fields: self::DOC_REFUSED)]
+    #[Doc\Response(422, 'Validation failed.', fields: self::DOC_FAILED)]
     public function actionSignup()
     {
         if (!ApiAccess::signupAllowed()) {
@@ -130,7 +218,7 @@ class DefaultController extends Controller
                 'status' => AccountStatus::ACTIVE,
                 'message' => 'Registration successful',
                 'user' => $this->userFields($user, true),
-            ];
+            ] + RegistrationRequirements::apiFields($user);
         }
 
         Yii::$app->response->statusCode = 422;
@@ -147,6 +235,19 @@ class DefaultController extends Controller
      * 
      * @return array
      */
+    #[Doc\Operation(
+        summary: 'Sign in or sign up with Google',
+        description: 'Send the ID token from Google Sign-In (web, Android or iOS client). A new account follows the site\'s approval setting, so it may '
+            . 'come back as '
+            . '`pending_approval` without a token. If an account with this email already exists and Google is not linked to it, the answer is 409 '
+            . '`account_exists`: the user signs in with the password and links Google with `connect`; later Google sign-ins go straight through.',
+    )]
+    #[Doc\Body(fields: ['id_token' => 'string - Google ID token'], required: ['id_token'])]
+    #[Doc\Response(200, 'Signed in, or a new account was created.', fields: self::DOC_SIGNED_IN)]
+    #[Doc\Response(400, 'id_token missing.', fields: self::DOC_DONE)]
+    #[Doc\Response(401, 'Invalid token.', fields: self::DOC_DONE)]
+    #[Doc\Response(403, 'Account not active, email not verified by Google, or sign-in/sign-up disabled.', fields: self::DOC_REFUSED)]
+    #[Doc\Response(409, 'An account with this email exists; sign in with the password and link it.', fields: self::DOC_ACCOUNT_EXISTS)]
     public function actionGoogleSignin()
     {
         if (!ApiAccess::loginAllowed()) {
@@ -162,17 +263,7 @@ class DefaultController extends Controller
         }
 
         try {
-            $client = Yii::createObject([
-                'class' => OAuthClient::class,
-                'clientId' => Yii::$app->setting->getValue('auth::googleClientId'),
-                'clientIds' => [
-                    Yii::$app->setting->getValue('auth::googleClientId'),
-                    'xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxx.apps.googleusercontent.com'
-                ],
-                'provider' => 'google',
-            ]);
-
-            $userData = $client->verifyIdToken($idToken);
+            $userData = $this->verifyGoogleIdToken($idToken);
 
             if (!$userData) {
                 Yii::$app->response->statusCode = 401;
@@ -199,6 +290,23 @@ class DefaultController extends Controller
      * 
      * @return array
      */
+    #[Doc\Operation(
+        summary: 'Sign in or sign up with Apple',
+        description: 'Send the identity token from Sign in with Apple. On the first sign-in Apple also gives the name; pass it in `user`. '
+            . 'An existing account that Apple is not linked to answers 409 `account_exists`, as with Google.',
+    )]
+    #[Doc\Body(fields: [
+        'id_token' => 'string - Apple identity token',
+        'user' => [
+            'type' => 'object',
+            'description' => 'First sign-in only, as Apple returns it (object or JSON string): `{"name": {"firstName": "...", "lastName": "..."}}`',
+        ],
+    ], required: ['id_token'])]
+    #[Doc\Response(200, 'Signed in, or a new account was created.', fields: self::DOC_SIGNED_IN)]
+    #[Doc\Response(400, 'id_token missing.', fields: self::DOC_DONE)]
+    #[Doc\Response(401, 'Invalid token.', fields: self::DOC_DONE)]
+    #[Doc\Response(403, 'Account not active or sign-in/sign-up disabled.', fields: self::DOC_REFUSED)]
+    #[Doc\Response(409, 'An account with this email exists; sign in with the password and link it.', fields: self::DOC_ACCOUNT_EXISTS)]
     public function actionAppleSignin()
     {
         if (!ApiAccess::loginAllowed()) {
@@ -239,10 +347,97 @@ class DefaultController extends Controller
     }
 
     /**
+     * Link Google/Apple to the signed-in account (decision 2026-11-04): the mobile counterpart of the profile's [Link].
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Link Google or Apple to my account',
+        description: 'Send the ID token from Google Sign-In or Sign in with Apple while signed in (Bearer). Afterwards `google-signin` / `apple-signin` '
+            . 'signs in to this account. An account has at most one Google and one Apple identity.',
+    )]
+    #[Doc\Body(
+        fields: ['provider' => 'enum:google,apple', 'id_token' => 'string - Google ID token or Apple identity token'],
+        required: ['provider', 'id_token'],
+    )]
+    #[Doc\Response(200, 'Linked.', fields: self::DOC_DONE)]
+    #[Doc\Response(400, 'provider or id_token missing.', fields: self::DOC_DONE)]
+    #[Doc\Response(401, 'Invalid token.', fields: self::DOC_DONE)]
+    #[Doc\Response(409, 'The identity is linked to another account, or another identity of this provider is linked.', fields: [
+        'success' => 'boolean',
+        'status' => 'enum:identity_taken,provider_linked',
+        'message' => 'string',
+    ])]
+    public function actionConnect()
+    {
+        $provider = (string) Yii::$app->request->getBodyParam('provider', '');
+        $idToken = (string) Yii::$app->request->getBodyParam('id_token', '');
+        if (!in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true) || $idToken === '') {
+            Yii::$app->response->statusCode = 400;
+            return ['success' => false, 'message' => 'provider and id_token are required'];
+        }
+
+        try {
+            $userData = $provider === OAuthLink::GOOGLE ? $this->verifyGoogleIdToken($idToken) : $this->processAppleIdToken($idToken, null, false);
+        } catch (Exception $e) {
+            Yii::error('OAuth connect API error: ' . $e->getMessage(), 'oauth');
+            $userData = false;
+        }
+        $identity = $userData ? OAuthLink::identityOf($userData) : null;
+        if ($identity === null || $identity[0] !== $provider) {
+            Yii::$app->response->statusCode = 401;
+            return ['success' => false, 'message' => 'Invalid ' . OAuthLink::label($provider) . ' ID token'];
+        }
+        $error = OAuthLink::link((int) Yii::$app->user->id, $provider, $identity[1], $userData['email'] ?? null);
+        if ($error !== null) {
+            Yii::$app->response->statusCode = 409;
+            return ['success' => false, 'status' => $error, 'message' => OAuthLink::errorMessage($error, $provider)];
+        }
+
+        return [
+            'success' => true,
+            'message' => Module::t('{provider} is now linked to your account.', ['provider' => OAuthLink::label($provider)]),
+        ];
+    }
+
+    /**
+     * Remove a linked Google/Apple identity from the signed-in account.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Unlink Google or Apple from my account',
+        description: 'Signed in (Bearer). Unlinking an identity that is not linked is not an error.',
+    )]
+    #[Doc\Body(fields: ['provider' => 'enum:google,apple'], required: ['provider'])]
+    #[Doc\Response(200, 'Unlinked.', fields: self::DOC_DONE)]
+    #[Doc\Response(400, 'provider missing.', fields: self::DOC_DONE)]
+    public function actionDisconnect()
+    {
+        $provider = (string) Yii::$app->request->getBodyParam('provider', '');
+        if (!in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true)) {
+            Yii::$app->response->statusCode = 400;
+            return ['success' => false, 'message' => 'provider is required'];
+        }
+        OAuthLink::unlink((int) Yii::$app->user->id, $provider);
+
+        return [
+            'success' => true,
+            'message' => Module::t('{provider} is no longer linked to your account.', ['provider' => OAuthLink::label($provider)]),
+        ];
+    }
+
+    /**
      * Get current user profile
      * 
      * @return array
      */
+    #[Doc\Operation(summary: 'My profile', description: 'The signed-in user. Also used by the `novavision login` CLI to check a token.', method: 'GET')]
+    #[Doc\Response(200, 'The user.', fields: ['success' => 'boolean', 'user' => [
+        'id' => 'integer', 'email' => 'string', 'username' => 'string', 'first_name' => 'string?', 'last_name' => 'string?',
+        'created_at' => 'string', 'updated_at' => 'string',
+        'linked_providers' => 'array - Linked sign-in providers (`google`, `apple`); with `apple`, account deletion asks Apple for a fresh code',
+    ]])]
     public function actionProfile()
     {
         if (Yii::$app->user->isGuest) {
@@ -265,8 +460,158 @@ class DefaultController extends Controller
                 'last_name' => $user->last_name,
                 'created_at' => $user->date_create,
                 'updated_at' => $user->date_update,
+                'linked_providers' => array_keys(OAuthLink::identities((int) $user->id_user)),
             ]
         ];
+    }
+
+    /**
+     * The signed-in user permanently deletes their own account (in-app account deletion, required by the app
+     * stores; usable by any client). The account is emptied and closed through UserDeleter::anonymize: sign-in data,
+     * memberships and other personal records are deleted in one transaction, while the work left in workspaces stays.
+     * The access token alone is not enough: the user proves who they are again with the password or a fresh
+     * Google/Apple ID token.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Delete my account',
+        description: 'Signed in (Bearer). Permanently closes the account: name, email, phone, sign-in methods, sessions, workspace '
+            . 'memberships and roles are deleted and the access token stops working; this cannot be undone. Apps, datasets and other work '
+            . 'the user created in workspaces are not deleted. Ask the user to confirm first and send `confirm: true`, together with a proof '
+            . 'of identity: `password`, or `provider` and a fresh `id_token` of a Google/Apple identity linked to the account. If the user '
+            . 'owns a workspace that has other members the answer is 422 with the reason and nothing changes. If Apple is linked, also send '
+            . 'the `authorizationCode` of the fresh Sign in with Apple as `apple_authorization_code` (valid for about 5 minutes): the '
+            . 'app\'s Apple tokens are then revoked, as Apple requires. A failed revoke does not stop the deletion; `apple_revoked` '
+            . 'tells the result.',
+    )]
+    #[Doc\Body(fields: [
+        'confirm' => 'boolean - Must be true',
+        'password' => 'string? - The account password; or send provider and id_token',
+        'provider' => 'enum:google,apple? - With id_token, instead of password',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
+        'apple_authorization_code' => 'string? - Fresh authorization code from Sign in with Apple; only when Apple is linked',
+    ], required: ['confirm'])]
+    #[Doc\Response(200, 'Account deleted.', fields: [
+        'success' => 'boolean',
+        'message' => 'string',
+        'apple_revoked' => 'boolean? - Only when Apple was linked: whether Apple confirmed revoking the tokens',
+    ])]
+    #[Doc\Response(400, 'confirm missing or not true.', fields: self::DOC_DONE)]
+    #[Doc\Response(401, 'Not signed in.', fields: self::DOC_DONE)]
+    #[Doc\Response(403, 'Identity not confirmed: password or ID token missing or wrong.', fields: self::DOC_DONE)]
+    #[Doc\Response(422, 'The account cannot be deleted as is; the message says why (can be shown as is).', fields: self::DOC_DONE)]
+    #[Doc\Response(500, 'Unexpected error; nothing was deleted.', fields: self::DOC_DONE)]
+    public function actionDeleteAccount()
+    {
+        $confirm = Yii::$app->request->getBodyParam('confirm');
+        if (!in_array($confirm, [true, 1, '1', 'true'], true)) {
+            Yii::$app->response->statusCode = 400;
+            return ['success' => false, 'message' => Module::t('To delete your account, send confirm: true.')];
+        }
+
+        $user = Yii::$app->user->identity;
+        $idUser = (int) $user->id_user;
+        $username = (string) $user->username;
+        if (!$this->identityConfirmed($user)) {
+            AuthLogger::record(AuthLog::EVENT_ACCOUNT_DELETE, [
+                'result' => AuthLog::RESULT_ERROR,
+                'method' => null,
+                'reason' => 'identity_not_confirmed',
+                'id_user' => $idUser,
+                'username' => $username,
+            ]);
+            Yii::$app->response->statusCode = 403;
+            return [
+                'success' => false,
+                'message' => Module::t('Confirm your identity to delete your account: send your password, or sign in with Google or Apple again.'),
+            ];
+        }
+
+        $appleLinked = isset(OAuthLink::identities($idUser)[OAuthLink::APPLE]);
+        $appleCode = trim((string) Yii::$app->request->getBodyParam('apple_authorization_code', ''));
+
+        try {
+            UserDeleter::anonymize($idUser);
+        } catch (UserDeleteException $e) {
+            Yii::$app->response->statusCode = 422;
+            return ['success' => false, 'message' => $e->getMessage()];
+        } catch (\Throwable $e) {
+            Yii::error('Account delete failed for user ' . $idUser . ': ' . $e->getMessage() . "\n" . $e->getTraceAsString(), __METHOD__);
+            Yii::$app->response->statusCode = 500;
+            return ['success' => false, 'message' => Module::t('Your account could not be deleted. Please try again later.')];
+        }
+
+        AuthLogger::record(AuthLog::EVENT_ACCOUNT_DELETE, [
+            'method' => null,
+            'id_user' => $idUser,
+            'username' => $username,
+        ]);
+
+        $response = ['success' => true, 'message' => Module::t('Your account has been deleted.')];
+        if ($appleLinked) {
+            if ($appleCode === '') {
+                Yii::warning('Account ' . $idUser . ' deleted without apple_authorization_code; Apple tokens not revoked', __METHOD__);
+            }
+            $response['apple_revoked'] = $appleCode !== '' && AppleTokenRevoker::revoke($appleCode);
+        }
+
+        return $response;
+    }
+
+    /**
+     * Whether the request proves again who the signed-in user is: the account password, or a fresh ID token of a
+     * Google/Apple identity that is linked to this account.
+     */
+    private function identityConfirmed(User $user): bool
+    {
+        $request = Yii::$app->request;
+        $password = (string) $request->getBodyParam('password', '');
+        if ($password !== '') {
+            return $this->passwordConfirmed($user, $password);
+        }
+
+        $provider = (string) $request->getBodyParam('provider', '');
+        $idToken = (string) $request->getBodyParam('id_token', '');
+        if (!in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true) || $idToken === '') {
+            return false;
+        }
+        try {
+            $userData = $provider === OAuthLink::GOOGLE ? $this->verifyGoogleIdToken($idToken) : $this->processAppleIdToken($idToken, null, false);
+        } catch (\Throwable $e) {
+            Yii::error('Account delete identity check failed: ' . $e->getMessage(), 'oauth');
+            $userData = false;
+        }
+        $identity = $userData ? OAuthLink::identityOf($userData) : null;
+        $linked = OAuthLink::identities((int) $user->id_user)[$provider]['provider_id'] ?? null;
+
+        return $identity !== null && $identity[0] === $provider && $linked !== null && hash_equals((string) $linked, $identity[1]);
+    }
+
+    /**
+     * The password check of account deletion, behind the same lock as login (LoginThrottle): guessing here locks
+     * the account exactly as guessing at the login does.
+     */
+    private function passwordConfirmed(User $user, string $password): bool
+    {
+        $name = (string) $user->username;
+        $ip = LoginThrottle::requestIp();
+        if (LoginThrottle::lockedFor($name, $user, $ip) > 0 || !LoginThrottle::reserve($name, $user, $ip)) {
+            AuthLogger::failed($name, $user, AuthLog::REASON_LOCKED, AuthLog::METHOD_PASSWORD);
+            return false;
+        }
+        try {
+            $valid = !ProviderAccount::corporateOnly($user) && $user->validatePassword($password);
+        } catch (\Throwable $e) {
+            $valid = false;
+        }
+        if (!$valid) {
+            AuthLogger::failed($name, $user, AuthLog::REASON_WRONG_PASSWORD, AuthLog::METHOD_PASSWORD);
+            return false;
+        }
+        LoginThrottle::succeeded($name, $user, $ip);
+
+        return true;
     }
 
     /**
@@ -274,6 +619,13 @@ class DefaultController extends Controller
      * 
      * @return array
      */
+    #[Doc\Operation(
+        summary: 'Request a password reset email',
+        description: 'Sends a link with a reset token to the address. The same message is returned whether or not the address has an account.',
+    )]
+    #[Doc\Body(PasswordResetRequestForm::class)]
+    #[Doc\Response(200, 'Email sent (or nothing to send).', fields: self::DOC_DONE)]
+    #[Doc\Response(422, 'Invalid email.', fields: self::DOC_KEY_ERRORS, list: true)]
     public function actionRequestPasswordReset()
     {
         $model = new PasswordResetRequestForm();
@@ -286,13 +638,13 @@ class DefaultController extends Controller
                         'success' => true
                     ];
                 } else {
-                    return $this->error(['PasswordReset' => 'Sorry, we are unable to reset password for the provided email address.']);
+                    return RestHelper::error(['PasswordReset' => 'Sorry, we are unable to reset password for the provided email address.']);
                 }
             } else {
-                return $this->modelError($model);
+                return RestHelper::modelError($model);
             }
         } else {
-            return $this->error(['PasswordResetRequest' => 'Email (email) is required.']);
+            return RestHelper::error(['PasswordResetRequest' => 'Email (email) is required.']);
         }
     }
 
@@ -301,6 +653,10 @@ class DefaultController extends Controller
      * 
      * @return array
      */
+    #[Doc\Operation(summary: 'Set a new password', description: '`token` is the one in the reset link.')]
+    #[Doc\Body(fields: ['token' => 'string - Token from the reset email', 'password' => 'string - At least 12 characters, not easy to guess'], required: ['token', 'password'])]
+    #[Doc\Response(200, 'Password changed.', fields: self::DOC_DONE)]
+    #[Doc\Response(422, 'Missing or invalid token or password.', fields: self::DOC_KEY_ERRORS, list: true)]
     public function actionResetPassword()
     {
         $bodyParams = Yii::$app->request->getBodyParams();
@@ -308,17 +664,17 @@ class DefaultController extends Controller
         $password = $bodyParams['password'] ?? null;
 
         if (!$token) {
-            return $this->error(['ResetPassword' => 'Token (token) is required.']);
+            return RestHelper::error(['ResetPassword' => 'Token (token) is required.']);
         }
 
         if (!$password) {
-            return $this->error(['ResetPassword' => 'Password (password) is required.']);
+            return RestHelper::error(['ResetPassword' => 'Password (password) is required.']);
         }
 
         try {
             $model = new ResetPasswordForm($token);
         } catch (InvalidParamException $e) {
-            return $this->error(['ResetPassword' => $e->getMessage()]);
+            return RestHelper::error(['ResetPassword' => $e->getMessage()]);
         }
 
         $model->password = $password;
@@ -328,7 +684,7 @@ class DefaultController extends Controller
                 'success' => true
             ];
         } else {
-            return $this->modelError($model);
+            return RestHelper::modelError($model);
         }
     }
 
@@ -339,7 +695,22 @@ class DefaultController extends Controller
      * @param mixed $userParam
      * @return array|false
      */
-    private function processAppleIdToken($idToken, $userParam = null)
+    private function verifyGoogleIdToken(string $idToken)
+    {
+        $client = Yii::createObject([
+            'class' => OAuthClient::class,
+            'clientId' => Yii::$app->setting->getValue('auth::googleClientId'),
+            'clientIds' => [
+                Yii::$app->setting->getValue('auth::googleClientId'),
+                'xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxx.apps.googleusercontent.com'
+            ],
+            'provider' => 'google',
+        ]);
+
+        return $client->verifyIdToken($idToken);
+    }
+
+    private function processAppleIdToken($idToken, $userParam = null, bool $requireEmail = true)
     {
         $appleHelper = Yii::createObject([
             'class' => AppleJWTHelper::class,
@@ -349,13 +720,13 @@ class DefaultController extends Controller
         ]);
 
         $tokenData = $appleHelper->decodeIdToken($idToken);
-        if (!$tokenData || empty($tokenData['email'])) {
+        if (!$tokenData || empty($tokenData['sub']) || ($requireEmail && empty($tokenData['email']))) {
             return false;
         }
 
         $userData = [
-            'apple_id' => $tokenData['sub'] ?? null,
-            'email' => $tokenData['email'],
+            'apple_id' => $tokenData['sub'],
+            'email' => $tokenData['email'] ?? '',
             'email_verified' => $tokenData['email_verified'] ?? false,
             'name' => '',
             'given_name' => '',
@@ -388,7 +759,19 @@ class DefaultController extends Controller
     {
         $account = OAuthAccount::resolve($userData, ApiAccess::signupAllowed());
         $user = $account->user;
+        if ($user === null && $account->reason === OAuthAccount::REASON_ACCOUNT_EXISTS) {
+            $email = (string) ($userData['email'] ?? '');
+            AuthLogger::providerFailed($provider, $email, null, AuthLog::REASON_ACCOUNT_EXISTS);
+            Yii::$app->response->statusCode = 409;
+            return [
+                'success' => false,
+                'status' => OAuthAccount::REASON_ACCOUNT_EXISTS,
+                'message' => (string) $account->message,
+                'is_new_user' => false,
+            ];
+        }
         $refusals = [
+            OAuthAccount::REASON_CORPORATE_ONLY => OAuthAccount::REASON_CORPORATE_ONLY,
             OAuthAccount::REASON_EMAIL_NOT_VERIFIED => OAuthAccount::REASON_EMAIL_NOT_VERIFIED,
             OAuthAccount::REASON_SIGNUP_DISABLED => ApiAccess::SIGNUP_DISABLED,
         ];
@@ -412,6 +795,7 @@ class DefaultController extends Controller
         }
 
         if ((int) $user->status !== User::STATUS_ACTIVE) {
+            AuthLogger::providerFailed($provider, (string) $user->email, $user, AccountStatus::of($user));
             if (!$account->isNew) {
                 Yii::$app->response->statusCode = 403;
                 return ['success' => false] + $this->inactiveFields($user) + ['is_new_user' => false];
@@ -428,7 +812,7 @@ class DefaultController extends Controller
             'message' => $account->isNew ? 'Account created and logged in with ' . $provider : 'Login successful with ' . $provider,
             'is_new_user' => $account->isNew,
             'user' => $this->userFields($user, true),
-        ];
+        ] + RegistrationRequirements::apiFields($user);
     }
 
     /**
