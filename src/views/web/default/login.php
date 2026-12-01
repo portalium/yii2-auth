@@ -98,6 +98,7 @@ $boxGradient = "linear-gradient(135deg, {$color1} 0%, {$color2} 100%)";
             <h3 class="card-title text-center mb-1 fw-bold text-dark"><?= Module::t('Log in to Command Center') ?></h3>
             <p class="text-center text-muted mb-3"><?= Html::encode($_formSubtitle) ?></p>
             <?= $this->render('_notice') ?>
+            <?= $this->render('_flash') ?>
             <!-- Social Providers -->
             <?php
             $providers = [
@@ -246,6 +247,7 @@ $boxGradient = "linear-gradient(135deg, {$color1} 0%, {$color2} 100%)";
                 <p class="auth-form-subtitle"><?= Html::encode($_formSubtitle) ?></p>
             </div>
             <?= $this->render('_notice') ?>
+            <?= $this->render('_flash') ?>
             <?php $form = ActiveForm::begin([
                 'id' => 'login-form',
                 'fieldConfig' => [

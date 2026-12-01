@@ -26,6 +26,7 @@ use portalium\auth\components\ApiAccess;
 use portalium\auth\components\OAuthAccount;
 use portalium\auth\components\OAuthLink;
 use portalium\auth\components\RegistrationRequirements;
+use portalium\auth\components\SmsVerificationService;
 use portalium\auth\Module;
 use portalium\auth\models\PasswordResetRequestForm;
 use portalium\auth\models\ResetPasswordForm;
@@ -38,7 +39,7 @@ use portalium\helpers\RestHelper;
 #[Doc\Operation(
     action: [
         'login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account',
-        'request-password-reset', 'reset-password',
+        'request-password-reset', 'reset-password', 'request-sms-verification', 'verify-sms-verification',
     ],
     audience: Doc\Operation::PUBLIC,
     method: 'POST',
@@ -82,6 +83,16 @@ class DefaultController extends Controller
     private const DOC_FAILED = ['success' => 'boolean', 'message' => 'string', 'errors' => 'object - Field => messages'];
     private const DOC_KEY_ERRORS = ['key' => 'string', 'message' => 'string'];
     private const DOC_DONE = ['success' => 'boolean', 'message' => 'string'];
+    private const DOC_SMS_RESULT = [
+        'success' => 'boolean',
+        'status' => 'enum:pending,unknown,already_verified,verified,not_sent,locked,expired,rejected',
+        'error' => 'string? - Machine-readable reason on failure, e.g. resend_too_soon, invalid_code, sms_disabled',
+        'message' => 'string - In the user\'s language; can be shown as is',
+        'retry_after' => 'integer? - Seconds to wait before the next try',
+        'expires_in' => 'integer? - Seconds the code stays valid',
+        'tel_no' => 'string? - Only when verified',
+        'sms_verified' => 'integer? - Only when verified',
+    ];
 
     /**
      * API behaviors
@@ -113,7 +124,7 @@ class DefaultController extends Controller
         // profile: Bearer API key authentication; the `novavision login` CLI uses this
         $behaviors['authenticator'] = [
             'class' => HttpBearerAuth::class,
-            'only' => ['profile', 'connect', 'disconnect', 'delete-account'],
+            'only' => ['profile', 'connect', 'disconnect', 'delete-account', 'request-sms-verification', 'verify-sms-verification'],
         ];
         // The CORS preflight (OPTIONS) must be answered before authentication runs
         $behaviors = ['corsFilter' => $behaviors['corsFilter']] + $behaviors;
@@ -436,6 +447,7 @@ class DefaultController extends Controller
     #[Doc\Response(200, 'The user.', fields: ['success' => 'boolean', 'user' => [
         'id' => 'integer', 'email' => 'string', 'username' => 'string', 'first_name' => 'string?', 'last_name' => 'string?',
         'created_at' => 'string', 'updated_at' => 'string',
+        'tel_no' => 'string? - E.164 phone number', 'sms_verified' => 'integer - 10 = the phone number was confirmed by SMS, 20 = not confirmed',
         'linked_providers' => 'array - Linked sign-in providers (`google`, `apple`); with `apple`, account deletion asks Apple for a fresh code',
     ]])]
     public function actionProfile()
@@ -460,9 +472,87 @@ class DefaultController extends Controller
                 'last_name' => $user->last_name,
                 'created_at' => $user->date_create,
                 'updated_at' => $user->date_update,
+                'tel_no' => $user->tel_no,
+                'sms_verified' => (int) $user->sms_verified,
                 'linked_providers' => array_keys(OAuthLink::identities((int) $user->id_user)),
             ]
         ];
+    }
+
+    /**
+     * Send a 6-digit SMS code to a phone number of the signed-in user (SmsVerificationService::requestCode).
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Send an SMS verification code',
+        description: 'Signed in (Bearer); the email address must be verified. Sends a 6-digit code valid for 5 minutes to `tel_no`. '
+            . 'The same answer is returned when the number belongs to another account (no SMS is sent then). Off unless the '
+            . 'administrator enables SMS (`sms_disabled`).',
+    )]
+    #[Doc\Body(fields: ['tel_no' => 'string - E.164 phone number, e.g. +905551234567'], required: ['tel_no'])]
+    #[Doc\Response(200, 'Code sent, delivery uncertain, or the number is already verified.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(400, 'tel_no missing.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(403, 'Email not verified.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(422, 'Invalid phone number.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(429, 'Wait before the next code, hourly limit reached or locked after wrong codes.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(503, 'SMS is disabled or the message could not be sent.', fields: self::DOC_SMS_RESULT)]
+    public function actionRequestSmsVerification()
+    {
+        $telNo = Yii::$app->request->getBodyParam('tel_no');
+        if (!is_string($telNo) || trim($telNo) === '') {
+            Yii::$app->response->statusCode = 400;
+            return [
+                'success' => false,
+                'error' => 'tel_no_required',
+                'message' => 'Telephone number (tel_no) is required',
+            ];
+        }
+
+        return $this->smsResult((new SmsVerificationService())->requestCode(trim($telNo)));
+    }
+
+    /**
+     * Check the SMS code; on success the number is saved on the signed-in user as verified.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Confirm the SMS verification code',
+        description: 'Signed in (Bearer). On success the number is saved as the user\'s `tel_no` with `sms_verified` = 10. Five wrong codes '
+            . 'lock verification for 15 minutes.',
+    )]
+    #[Doc\Body(fields: ['code' => 'string - The 6-digit code from the SMS'], required: ['code'])]
+    #[Doc\Response(200, 'Verified.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(400, 'code missing.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(422, 'Wrong or expired code, or the number cannot be verified.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(429, 'Locked after too many wrong codes.', fields: self::DOC_SMS_RESULT)]
+    public function actionVerifySmsVerification()
+    {
+        $code = Yii::$app->request->getBodyParam('code');
+        if (!is_string($code) || trim($code) === '') {
+            Yii::$app->response->statusCode = 400;
+            return [
+                'success' => false,
+                'error' => 'code_required',
+                'message' => 'Verification code (code) is required',
+            ];
+        }
+
+        return $this->smsResult((new SmsVerificationService())->verifyCode(trim($code)));
+    }
+
+    /**
+     * Moves the service's http_status into the response status code.
+     */
+    private function smsResult(array $result): array
+    {
+        if (empty($result['success'])) {
+            Yii::$app->response->statusCode = (int) ($result['http_status'] ?? 422);
+        }
+        unset($result['http_status']);
+
+        return $result;
     }
 
     /**
