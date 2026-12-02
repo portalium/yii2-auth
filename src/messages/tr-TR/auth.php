@@ -86,8 +86,9 @@ return [
     'Deny' => 'Reddet',
     'You will be sent back to {uri}.' => 'Ardından {uri} adresine dönülecek.',
     'Access request failed' => 'Erişim isteği geçersiz',
-    'An account with this email already exists. Sign in with your password, then link {provider} from your profile.'
-    => 'Bu e-postayla bir hesap zaten var. Şifrenizle giriş yapın, ardından {provider} hesabınızı profilinizden bağlayın.',
+    'An account with this email already exists. Sign in with your password (no password? use «Forgot password?» to set one), then link {provider} from your profile.'
+    => 'Bu e-postayla bir hesap zaten var. Şifrenizle giriş yapın (şifreniz yoksa «Şifremi unuttum» ile bir şifre belirleyin), ardından {provider} hesabınızı profilinizden bağlayın.',
+    'Sign-in method linked' => 'Giriş yöntemi bağlandı',
     'This {provider} account is already linked to another account.' => 'Bu {provider} hesabı başka bir hesaba bağlı.',
     'Another {provider} account is already linked. Remove it first.' => 'Başka bir {provider} hesabı zaten bağlı. Önce onu kaldırın.',
     'Linking {provider} failed or took too long. Please try again.' => '{provider} bağlanamadı ya da süre doldu. Lütfen tekrar deneyin.',

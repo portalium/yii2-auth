@@ -62,6 +62,7 @@ class TriggerActions extends BaseObject
             AuthSession::tableName(),
             '{{%' . Module::$tablePrefix . 'session_limit}}',
             SignupSource::table(),
+            '{{%' . OAuthLegacyLink::table() . '}}',
             '{{%' . Module::$tablePrefix . 'oauth_code}}',
             '{{%' . Module::$tablePrefix . 'sms_verification}}',
         ];
