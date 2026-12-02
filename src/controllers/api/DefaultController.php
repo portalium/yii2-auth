@@ -27,6 +27,7 @@ use portalium\auth\components\OAuthAccount;
 use portalium\auth\components\OAuthLink;
 use portalium\auth\components\RegistrationRequirements;
 use portalium\auth\components\SmsVerificationService;
+use portalium\auth\components\SignupVerificationService;
 use portalium\auth\Module;
 use portalium\auth\models\PasswordResetRequestForm;
 use portalium\auth\models\ResetPasswordForm;
@@ -55,14 +56,34 @@ class DefaultController extends Controller
         'last_name' => 'string?',
         'access_token' => 'string - Only for an active, signed-in account; send it as `Authorization: Bearer <token>`',
     ];
-    private const DOC_STATUS = 'enum:active,pending_approval,email_not_verified,inactive,api_login_disabled,api_signup_disabled,'
-        . 'provider_email_not_verified - Machine-readable result';
+    private const DOC_STATUS = 'enum:active,pending_approval,email_not_verified,verification_required,inactive,api_login_disabled,'
+        . 'api_signup_disabled,provider_email_not_verified - Machine-readable result';
+    private const DOC_VERIFICATION = [
+        'token' => 'string - Sign-up verification token: only for signup-verification-send / -verify, not a login token',
+        'methods' => 'array - Channels a code can go to now: sms (only when SMS is enabled), email',
+        'expires_in' => 'integer - Seconds the token stays valid; after that, sign in again to get a new one',
+    ];
+    private const DOC_SIGNUP_CODE = [
+        'success' => 'boolean',
+        'error' => 'string? - On failure: invalid_token, invalid_method, invalid_phone_number, sms_disabled, resend_too_soon, '
+            . 'send_rate_limited, destination_rate_limited, too_many_attempts, sms_not_sent, email_not_sent, code_expired, invalid_code, phone_unavailable',
+        'message' => 'string - In the user\'s language; can be shown as is',
+        'retry_after' => 'integer? - Seconds to wait before the next try',
+        'method' => 'string? - sms | email (send)',
+        'destination' => 'string? - Masked phone or email the code went to (send)',
+        'expires_in' => 'integer? - Seconds the code stays valid (send)',
+        'resend_in' => 'integer? - Seconds before another code can be requested (send)',
+        'attempts_left' => 'integer? - With invalid_code',
+        'status' => 'string? - active (verify)',
+        'user' => 'object? - Signed-in user with access_token (verify)',
+    ];
     private const DOC_SIGNED_IN = [
         'success' => 'boolean',
         'status' => self::DOC_STATUS,
         'message' => 'string - In the user\'s language; can be shown as is',
         'approval_contact' => 'string? - Only with pending_approval: address to contact the administrator',
         'is_new_user' => 'boolean - Google/Apple only',
+        'verification' => self::DOC_VERIFICATION,
         'user' => self::DOC_USER,
         'registration_required' => 'boolean - A required document is not accepted yet: show the "complete registration" step',
         'registration_items' => 'array - {key, label, url, required, accepted} per document',
@@ -72,6 +93,7 @@ class DefaultController extends Controller
         'status' => self::DOC_STATUS,
         'message' => 'string',
         'approval_contact' => 'string?',
+        'verification' => self::DOC_VERIFICATION,
         'errors' => 'object - Field => messages',
     ];
     private const DOC_ACCOUNT_EXISTS = [
@@ -181,8 +203,12 @@ class DefaultController extends Controller
         if ($model->getAccountStatus() !== null) {
             Yii::$app->response->statusCode = 403;
             $message = (string) $model->getAccountMessage();
-            return ['success' => false] + $this->statusFields($model->getAccountStatus(), $message)
-                + ['errors' => ['password' => [$message]]];
+            $refused = ['success' => false] + $this->statusFields($model->getAccountStatus(), $message);
+            // The password was correct: a sign-up still waiting for its code gets a new token to continue.
+            if ($model->getAccountStatus() === AccountStatus::VERIFICATION_REQUIRED && $model->getAccountUser() !== null) {
+                $refused['verification'] = SignupVerificationService::start($model->getAccountUser());
+            }
+            return $refused + ['errors' => ['password' => [$message]]];
         }
 
         Yii::$app->response->statusCode = 401;
@@ -218,6 +244,15 @@ class DefaultController extends Controller
         $model = new SignupForm();
 
         if ($model->load(Yii::$app->request->getBodyParams(), '') && ($user = $model->signup(false))) {
+            if ((int) $user->status === User::STATUS_ACTIVE && SignupVerificationService::appliesToSignup($model->invitationMatched())) {
+                return [
+                    'success' => true,
+                    'status' => AccountStatus::VERIFICATION_REQUIRED,
+                    'message' => AccountStatus::inactiveMessage($user),
+                    'verification' => SignupVerificationService::start($user),
+                    'user' => $this->userFields($user, false),
+                ];
+            }
             if ((int) $user->status !== User::STATUS_ACTIVE) {
                 return ['success' => true] + $this->inactiveFields($user) + ['user' => $this->userFields($user, false)];
             }
@@ -540,6 +575,81 @@ class DefaultController extends Controller
         }
 
         return $this->smsResult((new SmsVerificationService())->verifyCode(trim($code)));
+    }
+
+    /**
+     * Send the sign-up code by SMS or email (SignupVerificationService::send). No Bearer: the account is not active yet.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Send the sign-up verification code',
+        description: 'For an account whose sign-up or login answered `verification_required`. The user chooses `method`: `sms` '
+            . '(with `tel_no`) or `email` (the sign-up address). A 6-digit code valid for 5 minutes is sent; a new one can be '
+            . 'requested after 60 s, at most 5 an hour. When the number belongs to another account the answer is the same but '
+            . 'no SMS is sent.',
+    )]
+    #[Doc\Body(
+        fields: [
+            'token' => 'string - verification.token from sign-up or login',
+            'method' => 'string - sms | email',
+            'tel_no' => 'string? - E.164 phone number, required for sms, e.g. +905551234567',
+        ],
+        required: ['token', 'method'],
+    )]
+    #[Doc\Response(200, 'Code sent.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(401, 'Token unknown or expired: sign in again.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(422, 'Invalid method or phone number.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(429, 'Too soon, hourly limit reached or locked after wrong codes.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(503, 'SMS disabled, or the SMS/email could not be sent.', fields: self::DOC_SIGNUP_CODE)]
+    public function actionSignupVerificationSend()
+    {
+        $request = Yii::$app->request;
+        $telNo = $request->getBodyParam('tel_no');
+
+        return $this->smsResult((new SignupVerificationService())->send(
+            $request->getBodyParam('token'),
+            $request->getBodyParam('method'),
+            is_string($telNo) ? trim($telNo) : $telNo
+        ));
+    }
+
+    /**
+     * Confirm the sign-up code; on success the account is active and signed in.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Confirm the sign-up verification code',
+        description: 'A correct code activates the account, marks the chosen channel as verified (`tel_no` + `sms_verified`, or the '
+            . 'email) and returns the user with `access_token`. Five wrong codes lock for 15 minutes.',
+    )]
+    #[Doc\Body(fields: ['token' => 'string - verification.token', 'code' => 'string - The 6-digit code'], required: ['token', 'code'])]
+    #[Doc\Response(200, 'Verified and signed in.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(401, 'Token unknown or expired: sign in again.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(422, 'Wrong or expired code, or the number cannot be used.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(429, 'Locked after too many wrong codes.', fields: self::DOC_SIGNUP_CODE)]
+    public function actionSignupVerificationVerify()
+    {
+        $request = Yii::$app->request;
+        $code = $request->getBodyParam('code');
+        $result = (new SignupVerificationService())->verify($request->getBodyParam('token'), is_string($code) ? trim($code) : $code);
+        if (empty($result['success'])) {
+            return $this->smsResult($result);
+        }
+
+        $user = $result['user'];
+        if (empty($result['active'])) {
+            return ['success' => true] + $this->inactiveFields($user) + ['user' => $this->userFields($user, false)];
+        }
+        Yii::$app->user->login($user, 3600 * 24 * 30);
+
+        return [
+            'success' => true,
+            'status' => AccountStatus::ACTIVE,
+            'message' => Module::t('Your account is verified.'),
+            'user' => $this->userFields($user, true),
+        ] + RegistrationRequirements::apiFields($user);
     }
 
     /**
