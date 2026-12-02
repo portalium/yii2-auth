@@ -382,7 +382,7 @@ class DefaultController extends WebController
     /**
      * Ask for an SMS code for a phone number of the signed-in user. The profile page links here with ?tel_no=...
      * to prefill the number; the number is stored only after the code is confirmed (actionVerifySmsVerification).
-     * The service requires a verified email and SMS to be enabled.
+     * The service requires the account password and SMS to be enabled.
      * @return string|\yii\web\Response
      */
     public function actionRequestSmsVerification()
@@ -393,7 +393,7 @@ class DefaultController extends WebController
         if (Yii::$app->request->isPost) {
             $phone = trim((string) Yii::$app->request->post('tel_no', ''));
             if ($phone !== '') {
-                $result = (new SmsVerificationService())->requestCode($phone);
+                $result = (new SmsVerificationService())->requestCode($phone, (string) Yii::$app->request->post('password', ''));
                 if (!empty($result['success'])) {
                     Yii::$app->session->setFlash('success', $result['message'] ?? Module::t('If the number is available, a verification code will be sent.'));
                     if (($result['status'] ?? '') === 'already_verified') {

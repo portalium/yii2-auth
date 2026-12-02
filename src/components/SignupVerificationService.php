@@ -13,26 +13,19 @@ use yii\db\Transaction;
 use yii\web\NotFoundHttpException;
 
 /**
- * Sign-up verification of an API account by a one-time code sent by SMS or email, chosen by the user after signing up.
+ * API sign-up verification by one-time codes. site::verifyEmail (Register Confirmation) and site::verifyPhone (Register
+ * Phone Confirmation) decide which channels are required; with both on the user confirms both before the account opens.
  *
- * With auth::signup_verification on, an account created through the API sign-up starts passive and gets a row here.
- * The client receives a short-lived token (not a login token): it can only ask for a code (send) and confirm it
- * (verify). A correct code activates the account, marks the chosen channel as verified (tel_no + sms_verified, or
- * email_verify) and signs the user in. The other channel stays unverified; nothing reminds the user of it.
- *
- * Limits match SmsVerificationService: 5 minute codes, 60 s between sends, 5 sends an hour, 5 wrong codes lock for
- * 15 minutes. A phone that belongs to another account gets the normal answer but no SMS (no account enumeration);
- * such a code can never be confirmed.
- *
- * Every public method returns an array: success ['success' => true, ...] or failure ['success' => false,
- * 'error' => code, 'message' => text, 'http_status' => int, 'retry_after' => ?int].
+ * Limits match SmsVerificationService. A phone that belongs to another account gets the normal answer but no SMS
+ * (no account enumeration); such a code can never be confirmed.
  */
 class SignupVerificationService
 {
     public const METHOD_SMS = 'sms';
     public const METHOD_EMAIL = 'email';
 
-    public const SETTING = 'auth::signup_verification';
+    public const SETTING_EMAIL = 'site::verifyEmail';
+    public const SETTING_PHONE = 'site::verifyPhone';
 
     public const TOKEN_TTL = 1800;
     public const CODE_TTL = 300;
@@ -44,11 +37,39 @@ class SignupVerificationService
     public const MAX_ATTEMPTS = 5;
     public const LOCKOUT_DURATION = 900;
 
-    public static function enabled(): bool
+    /**
+     * @return string[] the channels a new API account must confirm, in the order they are asked
+     */
+    public static function requiredMethods(): array
+    {
+        $methods = [];
+        if (self::settingOn(self::SETTING_EMAIL)) {
+            $methods[] = self::METHOD_EMAIL;
+        }
+        if (self::settingOn(self::SETTING_PHONE)) {
+            $methods[] = self::METHOD_SMS;
+        }
+
+        return $methods;
+    }
+
+    /**
+     * @return string[] the required channels $user has not confirmed yet
+     */
+    public static function remainingMethods(User $user): array
+    {
+        return array_values(array_filter(self::requiredMethods(), static function (string $method) use ($user) {
+            return $method === self::METHOD_EMAIL
+                ? (int) $user->email_verify !== User::EMAIL_VERIFY
+                : (int) $user->sms_verified !== User::SMS_VERIFY;
+        }));
+    }
+
+    private static function settingOn(string $name): bool
     {
         // A site that has the code but not yet the migration has no setting row; getValue() throws then.
         try {
-            return (string) Yii::$app->setting->getValue(self::SETTING) === '1';
+            return (string) Yii::$app->setting->getValue($name) === '1';
         } catch (NotFoundHttpException $e) {
             return false;
         }
@@ -73,28 +94,12 @@ class SignupVerificationService
     }
 
     /**
-     * The channels a code can go to now. SMS only when the notification module can send it.
-     *
-     * @return string[]
-     */
-    public static function methods(): array
-    {
-        $methods = [];
-        if (SmsVerificationService::isAvailable()) {
-            $methods[] = self::METHOD_SMS;
-        }
-        $methods[] = self::METHOD_EMAIL;
-
-        return $methods;
-    }
-
-    /**
-     * Whether a password sign-up through the API must be verified. Not when an invitation link activates the account
-     * (decision 28) or when new accounts wait for an administrator anyway (auth::user_status).
+     * Not when an invitation link activates the account (decision 28) or when new accounts wait for an administrator
+     * anyway (auth::user_status).
      */
     public static function appliesToSignup(bool $invitationMatched): bool
     {
-        return self::enabled()
+        return self::requiredMethods() !== []
             && !$invitationMatched
             && VerifyEmailForm::registrationStatus() === User::STATUS_ACTIVE;
     }
@@ -104,14 +109,14 @@ class SignupVerificationService
         // AccountStatus::of() runs on every refused login; a site that has the code but not yet the migration must not fail.
         return (int) $user->status === User::STATUS_PASSIVE
             && Yii::$app->db->getTableSchema(SignupVerification::tableName()) !== null
-            && SignupVerification::find()->where(['id_user' => $user->id_user])->exists();
+            && SignupVerification::find()->where(['id_user' => $user->id_user])->exists()
+            && self::remainingMethods($user) !== [];
     }
 
     /**
-     * Puts $user in the waiting state (passive) and issues a fresh token. Called after sign-up and again on each
-     * password login of a waiting account; a new token makes the previous one unusable.
+     * A new token makes the previous one unusable.
      *
-     * @return array ['token' => string, 'methods' => string[], 'expires_in' => int]
+     * @return array ['token' => string, 'required' => string[], 'remaining' => string[], 'expires_in' => int]
      */
     public static function start(User $user): array
     {
@@ -136,12 +141,20 @@ class SignupVerificationService
             throw new \RuntimeException('The sign-up verification could not be saved.');
         }
 
-        return ['token' => $token, 'methods' => self::methods(), 'expires_in' => self::TOKEN_TTL];
+        return self::verificationFields($token, $user);
+    }
+
+    private static function verificationFields(string $token, User $user): array
+    {
+        return [
+            'token' => $token,
+            'required' => self::requiredMethods(),
+            'remaining' => self::remainingMethods($user),
+            'expires_in' => self::TOKEN_TTL,
+        ];
     }
 
     /**
-     * Sends a code to the chosen channel.
-     *
      * @param mixed $token
      * @param mixed $method sms | email
      * @param mixed $telNo E.164, required for sms
@@ -151,7 +164,7 @@ class SignupVerificationService
         if (!in_array($method, [self::METHOD_SMS, self::METHOD_EMAIL], true)) {
             return self::failure('Choose SMS or email.', 'invalid_method', 422);
         }
-        if (!in_array($method, self::methods(), true)) {
+        if ($method === self::METHOD_SMS && !SmsVerificationService::isAvailable()) {
             return self::failure('SMS verification is not available.', 'sms_disabled', 503);
         }
         if ($method === self::METHOD_SMS && (!is_string($telNo) || !preg_match('/^\+[1-9]\d{1,14}\z/', $telNo))) {
@@ -169,6 +182,9 @@ class SignupVerificationService
             $user = $this->lockUser((int) $row->id_user);
             if ($user === null || (int) $user->status !== User::STATUS_PASSIVE) {
                 return self::failure('The verification link has expired. Sign in again to get a new one.', 'invalid_token', 401);
+            }
+            if (!in_array($method, self::remainingMethods($user), true)) {
+                return self::failure('This verification is not needed.', 'method_not_required', 422);
             }
 
             if ((int) $row->locked_until > $now) {
@@ -238,7 +254,7 @@ class SignupVerificationService
             );
 
             return self::failure(
-                $method === self::METHOD_SMS ? 'The SMS could not be sent. Try again or use email.' : 'The email could not be sent. Try again or use SMS.',
+                $method === self::METHOD_SMS ? 'The SMS could not be sent. Try again later.' : 'The email could not be sent. Try again later.',
                 $method === self::METHOD_SMS ? 'sms_not_sent' : 'email_not_sent',
                 503,
                 self::RESEND_INTERVAL
@@ -258,10 +274,9 @@ class SignupVerificationService
     }
 
     /**
-     * Confirms the code; on success the account is active and returned under 'user'.
-     *
      * @param mixed $token
      * @param mixed $code
+     * @return array on success also 'remaining' (string[]) and 'active' (bool)
      */
     public function verify($token, $code): array
     {
@@ -314,16 +329,33 @@ class SignupVerificationService
                     $row->save(false);
                     $transaction->commit();
 
-                    return self::failure('This phone number cannot be used. Try another number or email.', 'phone_unavailable', 422);
+                    return self::failure('This phone number cannot be used. Try another number.', 'phone_unavailable', 422);
                 }
             } else {
                 $user->email_verify = User::EMAIL_VERIFY;
+                if (!$user->save(false, ['email_verify'])) {
+                    throw new \RuntimeException('The email could not be marked as verified.');
+                }
             }
-            // If the site started requiring administrator approval meanwhile, the code proves the channel but does not
+
+            $remaining = self::remainingMethods($user);
+            if ($remaining !== []) {
+                // The next channel may be asked for at once; the wait between sends is per channel request.
+                $row->code_hash = null;
+                $row->code_expires_at = null;
+                $row->attempts = 0;
+                $row->last_sent_at = null;
+                $row->save(false);
+                $transaction->commit();
+
+                return ['success' => true, 'active' => false, 'remaining' => $remaining, 'user' => $user];
+            }
+
+            // If the site started requiring administrator approval meanwhile, the codes prove the channels but do not
             // stand in for the approval.
             $active = VerifyEmailForm::registrationStatus() === User::STATUS_ACTIVE;
             $user->status = $active ? User::STATUS_ACTIVE : User::STATUS_PASSIVE;
-            if (!$user->save(false, ['status', 'email_verify'])) {
+            if (!$user->save(false, ['status'])) {
                 throw new \RuntimeException('The account could not be activated.');
             }
             $row->delete();
@@ -332,7 +364,7 @@ class SignupVerificationService
             $this->rollBackIfOpen($transaction, $level);
         }
 
-        return ['success' => true, 'active' => $active, 'user' => $user];
+        return ['success' => true, 'active' => $active, 'remaining' => [], 'user' => $user];
     }
 
     /**

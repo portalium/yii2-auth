@@ -50,7 +50,8 @@ use yii\db\Transaction;
  *
  * SECURITY FEATURES (all enforced under a row lock, see below)
  * ------------------------------------------------------------
- *   - Only users with a verified e-mail can verify a phone.
+ *   - The account password is asked before a code is sent; a wrong password counts as a wrong code.
+ *   - After the change the account email is told about it (ContactChangeNotice).
  *   - Codes are stored hashed (like passwords), never in plain text.
  *   - Resend cooldown, per-hour send limit, max wrong attempts, then lockout.
  *   - Anti-enumeration: if the phone belongs to ANOTHER user, the response looks
@@ -92,13 +93,14 @@ class SmsVerificationService extends Component
      * Step 1 of verification: generate a code and send it to $phone.
      *
      * @param string $phone Phone number in E.164 format, e.g. "+905551234567".
+     * @param mixed  $password The signed-in user's password.
      * @return array Result array (see class docblock). Possible 'status' values:
      *               'pending'          code generated and SMS accepted by provider
      *               'unknown'          SMS delivery couldn't be confirmed
      *               'already_verified' this phone is already verified for the user
      *               'locked' / 'not_sent' (+ 'error' code) on failures
      */
-    public function requestCode($phone)
+    public function requestCode($phone, $password)
     {
         // ---------------------------------------------------------------
         // Phase 1: cheap validation (no DB locks yet)
@@ -120,9 +122,8 @@ class SmsVerificationService extends Component
             return $this->failure('User not found.', 'user_not_found', 404);
         }
 
-        // Phone verification is only allowed after the e-mail has been verified.
-        if ((int) $user->email_verify !== User::EMAIL_VERIFY) {
-            return $this->failure('Email must be verified before phone verification.', 'email_not_verified', 403);
+        if (!is_string($password) || $password === '') {
+            return $this->failure('Enter your password.', 'password_required', 400);
         }
 
         // Nothing to do if this exact number is already verified for this user.
@@ -171,6 +172,22 @@ class SmsVerificationService extends Component
             if ($verification && (int) $verification->locked_until > 0) {
                 $verification->attempts = 0;
                 $verification->locked_until = null;
+            }
+
+            if (!$user->validatePassword($password)) {
+                $verification = $verification ?: new SmsVerification(['id_user' => $user->id_user, 'last_sent_at' => 0]);
+                $verification->attempts = (int) $verification->attempts + 1;
+                $locked = (int) $verification->attempts >= self::MAX_ATTEMPTS;
+                if ($locked) {
+                    $this->clearActiveCode($verification);
+                    $this->clearPendingCode($verification);
+                    $verification->locked_until = $now + self::LOCKOUT_DURATION;
+                }
+                $this->save($verification);
+
+                return $this->finishTransaction($transaction, $locked
+                    ? $this->failure('Verification is temporarily locked. Try again later.', 'too_many_attempts', 429, self::LOCKOUT_DURATION, false, 'locked')
+                    : $this->failure('The password is incorrect.', 'invalid_password', 403, null, false, 'rejected'));
             }
 
             // --- Housekeeping: drop codes that have already expired ---
@@ -456,6 +473,7 @@ class SmsVerificationService extends Component
             // a failed statement (e.g. unique-constraint violation) aborts the whole
             // outer transaction, but rolling back to the savepoint lets us recover
             // and still save the cleared challenge below.
+            $oldPhone = (string) $user->tel_no;
             $inner = Yii::$app->db->beginTransaction();
             try {
                 $phoneSaved = $user->verifySmsPhone($matchedPhone);
@@ -492,6 +510,12 @@ class SmsVerificationService extends Component
             $this->save($verification);
 
             $transaction->commit();
+
+            if ($oldPhone !== (string) $user->tel_no) {
+                ContactChangeNotice::send((string) $user->email, $user, Module::t('The phone number of your account was changed to {value}.', [
+                    'value' => SignupVerificationService::mask(SignupVerificationService::METHOD_SMS, (string) $user->tel_no),
+                ]));
+            }
 
             return [
                 'success' => true,

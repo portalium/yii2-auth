@@ -26,6 +26,7 @@ use portalium\auth\components\ApiAccess;
 use portalium\auth\components\OAuthAccount;
 use portalium\auth\components\OAuthLink;
 use portalium\auth\components\RegistrationRequirements;
+use portalium\auth\components\EmailChangeService;
 use portalium\auth\components\SmsVerificationService;
 use portalium\auth\components\SignupVerificationService;
 use portalium\auth\Module;
@@ -41,6 +42,7 @@ use portalium\helpers\RestHelper;
     action: [
         'login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account',
         'request-password-reset', 'reset-password', 'request-sms-verification', 'verify-sms-verification',
+        'request-email-change', 'verify-email-change',
     ],
     audience: Doc\Operation::PUBLIC,
     method: 'POST',
@@ -60,13 +62,15 @@ class DefaultController extends Controller
         . 'api_signup_disabled,provider_email_not_verified - Machine-readable result';
     private const DOC_VERIFICATION = [
         'token' => 'string - Sign-up verification token: only for signup-verification-send / -verify, not a login token',
-        'methods' => 'array - Channels a code can go to now: sms (only when SMS is enabled), email',
+        'required' => 'array - Channels the site requires (site::verifyEmail, site::verifyPhone): email, sms',
+        'remaining' => 'array - Required channels not confirmed yet; ask for a code for each, in this order',
         'expires_in' => 'integer - Seconds the token stays valid; after that, sign in again to get a new one',
     ];
     private const DOC_SIGNUP_CODE = [
         'success' => 'boolean',
-        'error' => 'string? - On failure: invalid_token, invalid_method, invalid_phone_number, sms_disabled, resend_too_soon, '
-            . 'send_rate_limited, destination_rate_limited, too_many_attempts, sms_not_sent, email_not_sent, code_expired, invalid_code, phone_unavailable',
+        'error' => 'string? - On failure: invalid_token, invalid_method, method_not_required, invalid_phone_number, sms_disabled, '
+            . 'resend_too_soon, send_rate_limited, destination_rate_limited, too_many_attempts, sms_not_sent, email_not_sent, '
+            . 'code_expired, invalid_code, phone_unavailable',
         'message' => 'string - In the user\'s language; can be shown as is',
         'retry_after' => 'integer? - Seconds to wait before the next try',
         'method' => 'string? - sms | email (send)',
@@ -116,6 +120,17 @@ class DefaultController extends Controller
         'sms_verified' => 'integer? - Only when verified',
     ];
 
+    private const DOC_EMAIL_CHANGE = [
+        'success' => 'boolean',
+        'status' => 'enum:pending,verified? - On success',
+        'error' => 'string? - On failure: invalid_email, password_required, invalid_password, same_email, email_unavailable, '
+            . 'resend_too_soon, send_rate_limited, too_many_attempts, email_not_sent, code_not_found, code_expired, invalid_code',
+        'message' => 'string - In the user\'s language; can be shown as is',
+        'retry_after' => 'integer? - Seconds to wait before the next try',
+        'expires_in' => 'integer? - Seconds the code stays valid',
+        'email' => 'string? - The new address, when changed',
+    ];
+
     /**
      * API behaviors
      */
@@ -146,7 +161,10 @@ class DefaultController extends Controller
         // profile: Bearer API key authentication; the `novavision login` CLI uses this
         $behaviors['authenticator'] = [
             'class' => HttpBearerAuth::class,
-            'only' => ['profile', 'connect', 'disconnect', 'delete-account', 'request-sms-verification', 'verify-sms-verification'],
+            'only' => [
+                'profile', 'connect', 'disconnect', 'delete-account', 'request-sms-verification', 'verify-sms-verification',
+                'request-email-change', 'verify-email-change',
+            ],
         ];
         // The CORS preflight (OPTIONS) must be answered before authentication runs
         $behaviors = ['corsFilter' => $behaviors['corsFilter']] + $behaviors;
@@ -521,14 +539,18 @@ class DefaultController extends Controller
      */
     #[Doc\Operation(
         summary: 'Send an SMS verification code',
-        description: 'Signed in (Bearer); the email address must be verified. Sends a 6-digit code valid for 5 minutes to `tel_no`. '
-            . 'The same answer is returned when the number belongs to another account (no SMS is sent then). Off unless the '
-            . 'administrator enables SMS (`sms_disabled`).',
+        description: 'Signed in (Bearer). Adds or changes the phone number: the account password is required, then a 6-digit code '
+            . 'valid for 5 minutes goes to `tel_no`. A wrong password counts as a wrong code (5 lock for 15 minutes). Google/Apple '
+            . 'accounts have no known password; they set one with password reset first. The same answer is returned when the number '
+            . 'belongs to another account (no SMS is sent then). Off unless the administrator enables SMS (`sms_disabled`).',
     )]
-    #[Doc\Body(fields: ['tel_no' => 'string - E.164 phone number, e.g. +905551234567'], required: ['tel_no'])]
+    #[Doc\Body(
+        fields: ['tel_no' => 'string - E.164 phone number, e.g. +905551234567', 'password' => 'string - The account password'],
+        required: ['tel_no', 'password'],
+    )]
     #[Doc\Response(200, 'Code sent, delivery uncertain, or the number is already verified.', fields: self::DOC_SMS_RESULT)]
-    #[Doc\Response(400, 'tel_no missing.', fields: self::DOC_SMS_RESULT)]
-    #[Doc\Response(403, 'Email not verified.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(400, 'tel_no or password missing.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(403, 'Wrong password (`invalid_password`).', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(422, 'Invalid phone number.', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(429, 'Wait before the next code, hourly limit reached or locked after wrong codes.', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(503, 'SMS is disabled or the message could not be sent.', fields: self::DOC_SMS_RESULT)]
@@ -544,7 +566,7 @@ class DefaultController extends Controller
             ];
         }
 
-        return $this->smsResult((new SmsVerificationService())->requestCode(trim($telNo)));
+        return $this->smsResult((new SmsVerificationService())->requestCode(trim($telNo), Yii::$app->request->getBodyParam('password')));
     }
 
     /**
@@ -554,8 +576,8 @@ class DefaultController extends Controller
      */
     #[Doc\Operation(
         summary: 'Confirm the SMS verification code',
-        description: 'Signed in (Bearer). On success the number is saved as the user\'s `tel_no` with `sms_verified` = 10. Five wrong codes '
-            . 'lock verification for 15 minutes.',
+        description: 'Signed in (Bearer). On success the number is saved as the user\'s `tel_no` with `sms_verified` = 10 and the '
+            . 'account email is told about the change. Five wrong codes lock verification for 15 minutes.',
     )]
     #[Doc\Body(fields: ['code' => 'string - The 6-digit code from the SMS'], required: ['code'])]
     #[Doc\Response(200, 'Verified.', fields: self::DOC_SMS_RESULT)]
@@ -578,16 +600,62 @@ class DefaultController extends Controller
     }
 
     /**
+     * Step 1 of an email change (EmailChangeService::requestCode).
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Request an email change',
+        description: 'Signed in (Bearer). The account password and the new address are required; a 6-digit code valid for 5 minutes '
+            . 'goes to the new address. The email does not change until the code is confirmed. A wrong password counts as a wrong '
+            . 'code (5 lock for 15 minutes). Google/Apple accounts have no known password; they set one with password reset first.',
+    )]
+    #[Doc\Body(fields: ['email' => 'string - The new email address', 'password' => 'string - The account password'], required: ['email', 'password'])]
+    #[Doc\Response(200, 'Code sent to the new address.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(400, 'password missing.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(403, 'Wrong password (`invalid_password`).', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(422, 'Invalid address, the current address, or an address of another account.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(429, 'Too soon, hourly limit reached or locked after wrong attempts.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(503, 'The email could not be sent.', fields: self::DOC_EMAIL_CHANGE)]
+    public function actionRequestEmailChange()
+    {
+        $request = Yii::$app->request;
+
+        return $this->smsResult((new EmailChangeService())->requestCode($request->getBodyParam('email'), $request->getBodyParam('password')));
+    }
+
+    /**
+     * Step 2 of an email change (EmailChangeService::verifyCode).
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Confirm the email change',
+        description: 'Signed in (Bearer). A correct code saves the new address as verified and tells the old address about the change. '
+            . 'Five wrong codes lock for 15 minutes.',
+    )]
+    #[Doc\Body(fields: ['code' => 'string - The 6-digit code from the email'], required: ['code'])]
+    #[Doc\Response(200, 'Email changed.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(422, 'Wrong or expired code, no code requested, or the address was taken meanwhile.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(429, 'Locked after too many wrong attempts.', fields: self::DOC_EMAIL_CHANGE)]
+    public function actionVerifyEmailChange()
+    {
+        $code = Yii::$app->request->getBodyParam('code');
+
+        return $this->smsResult((new EmailChangeService())->verifyCode(is_string($code) ? trim($code) : $code));
+    }
+
+    /**
      * Send the sign-up code by SMS or email (SignupVerificationService::send). No Bearer: the account is not active yet.
      *
      * @return array
      */
     #[Doc\Operation(
         summary: 'Send the sign-up verification code',
-        description: 'For an account whose sign-up or login answered `verification_required`. The user chooses `method`: `sms` '
-            . '(with `tel_no`) or `email` (the sign-up address). A 6-digit code valid for 5 minutes is sent; a new one can be '
-            . 'requested after 60 s, at most 5 an hour. When the number belongs to another account the answer is the same but '
-            . 'no SMS is sent.',
+        description: 'For an account whose sign-up or login answered `verification_required`. `method` is one of '
+            . '`verification.remaining`: `email` (the sign-up address) or `sms` (with `tel_no`). A 6-digit code valid for 5 minutes '
+            . 'is sent; a new one can be requested after 60 s, at most 5 an hour. When the number belongs to another account the '
+            . 'answer is the same but no SMS is sent.',
     )]
     #[Doc\Body(
         fields: [
@@ -621,8 +689,9 @@ class DefaultController extends Controller
      */
     #[Doc\Operation(
         summary: 'Confirm the sign-up verification code',
-        description: 'A correct code activates the account, marks the chosen channel as verified (`tel_no` + `sms_verified`, or the '
-            . 'email) and returns the user with `access_token`. Five wrong codes lock for 15 minutes.',
+        description: 'A correct code marks its channel as verified (`tel_no` + `sms_verified`, or the email). While another required '
+            . 'channel remains the answer is `verification_required` with `verification.remaining` and the same token; after the last '
+            . 'one the account is active and the user comes with `access_token`. Five wrong codes lock for 15 minutes.',
     )]
     #[Doc\Body(fields: ['token' => 'string - verification.token', 'code' => 'string - The 6-digit code'], required: ['token', 'code'])]
     #[Doc\Response(200, 'Verified and signed in.', fields: self::DOC_SIGNUP_CODE)]
@@ -639,6 +708,15 @@ class DefaultController extends Controller
         }
 
         $user = $result['user'];
+        if (!empty($result['remaining'])) {
+            return [
+                'success' => true,
+                'status' => AccountStatus::VERIFICATION_REQUIRED,
+                'message' => Module::t('Verified. Now confirm the remaining step.'),
+                'verification' => ['remaining' => $result['remaining']],
+                'user' => $this->userFields($user, false),
+            ];
+        }
         if (empty($result['active'])) {
             return ['success' => true] + $this->inactiveFields($user) + ['user' => $this->userFields($user, false)];
         }
