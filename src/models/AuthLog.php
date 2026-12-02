@@ -115,6 +115,7 @@ class AuthLog extends ActiveRecord
             AuthSession::END_BY_ADMIN => 'Ended by an administrator',
             AccountStatus::PENDING_APPROVAL => 'Awaiting approval',
             AccountStatus::EMAIL_NOT_VERIFIED => 'Email not verified',
+            AccountStatus::VERIFICATION_REQUIRED => 'Sign-up code not confirmed',
             AccountStatus::INACTIVE => 'Account not active',
         ];
     }
