@@ -8,7 +8,7 @@ class m260318_145931_add_box_gradient_colors_setting extends Migration
 {
     public function safeUp()
     {
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::box_gradient_colors',
             'label' => 'Feature Box Gradient Colors',
@@ -19,6 +19,15 @@ class m260318_145931_add_box_gradient_colors_setting extends Migration
                 'help' => 'Two comma-separated hex codes for the linear gradient in the feature boxes.'
             ]),
         ]);
+    }
+
+    private function insertSetting(array $columns)
+    {
+        $table = SiteModule::$tablePrefix . 'setting';
+        $exists = (new \yii\db\Query())->from($table)->where(['name' => $columns['name']])->exists($this->db);
+        if (!$exists) {
+            $this->insert($table, $columns);
+        }
     }
 
     public function safeDown()

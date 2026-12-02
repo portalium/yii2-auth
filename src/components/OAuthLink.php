@@ -167,7 +167,7 @@ class OAuthLink
     public static function accountExistsMessage(string $provider): string
     {
         return Module::t(
-            'An account with this email already exists. Sign in with your password, then link {provider} from your profile.',
+            'An account with this email already exists. Sign in with your password (no password? use «Forgot password?» to set one), then link {provider} from your profile.',
             ['provider' => self::label($provider)]
         );
     }

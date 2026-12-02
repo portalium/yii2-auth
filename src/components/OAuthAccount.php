@@ -12,7 +12,8 @@ use portalium\user\models\User;
  *
  * An identity already linked to an account (OAuthLink, by the provider's user id) signs into that account. Otherwise,
  * if an account with the provider's email exists, it is not signed into: its owner signs in with the password and
- * links Google/Apple from the profile (decision 2026-11-04). A pending or deleted account is returned unchanged so the
+ * links Google/Apple from the profile (decision 2026-11-04). The only exception is an old account listed for the
+ * one-time link (OAuthLegacyLink, decision 2026-12-02), which is linked and signed into. A pending or deleted account is returned unchanged so the
  * caller shows its status (Card 2), but only if the provider verified the email; it is never activated or signed into
  * this way. A virtual (device) account is always refused. When no account exists, a new one is not created with an
  * address the provider has not verified (decision 6, 2026-10-18): doing so would let the token holder take an
@@ -83,6 +84,10 @@ class OAuthAccount
         $existing = User::findOne(['email' => $email]);
         if ($existing !== null) {
             if ((int) $existing->status !== User::STATUS_ACTIVE && (int) $existing->is_virtual !== 1 && self::providerVerified($userData)) {
+                $account->user = $existing;
+                return $account;
+            }
+            if (OAuthLegacyLink::link($existing, $provider, $providerId, $email, $userData)) {
                 $account->user = $existing;
                 return $account;
             }

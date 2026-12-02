@@ -4,6 +4,7 @@ namespace portalium\auth;
 
 use portalium\base\Event;
 use portalium\auth\components\AuthLogListener;
+use portalium\auth\components\OAuthLegacyLink;
 use portalium\auth\components\RegistrationRequirements;
 use portalium\auth\components\TriggerActions;
 use portalium\user\Module as UserModule;
@@ -17,6 +18,20 @@ class Module extends \portalium\base\Module
     
     public static $icon = 'key';
     public static $description = 'Auth Module';
+
+    /**
+     * One-time Google/Apple link of old accounts (OAuthLegacyLink): provider => domains whose mailboxes that provider
+     * runs. Only addresses on these domains are linked; an empty list turns the link off for that provider.
+     *
+     * @var array<string, string[]>
+     */
+    public $legacyLinkDomains = OAuthLegacyLink::DEFAULT_DOMAINS;
+
+    /** @var int days after an account was listed (by the migration) that it may still be linked; 0 or less turns it off */
+    public $legacyLinkDays = OAuthLegacyLink::DEFAULT_DAYS;
+
+    /** @var string|null last moment of the one-time link (any strtotime() text); when set, it replaces legacyLinkDays */
+    public $legacyLinkUntil;
 
     // Auth events
     const EVENT_ON_LOGIN = 'onLogin';

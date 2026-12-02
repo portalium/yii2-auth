@@ -9,7 +9,7 @@ class m260314_000003_add_login_text_settings extends Migration
 {
     public function safeUp()
     {
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::login_hero_title',
             'label' => 'Login Hero Title',
@@ -21,7 +21,7 @@ class m260314_000003_add_login_text_settings extends Migration
             ])
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::login_hero_subtitle',
             'label' => 'Login Hero Subtitle',
@@ -33,7 +33,7 @@ class m260314_000003_add_login_text_settings extends Migration
             ])
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::login_form_title',
             'label' => 'Login Form Title',
@@ -45,7 +45,7 @@ class m260314_000003_add_login_text_settings extends Migration
             ])
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::login_form_subtitle',
             'label' => 'Login Form Subtitle',
@@ -56,6 +56,15 @@ class m260314_000003_add_login_text_settings extends Migration
                 'help' => 'Subtext displayed below the login form heading.'
             ])
         ]);
+    }
+
+    private function insertSetting(array $columns)
+    {
+        $table = SiteModule::$tablePrefix . 'setting';
+        $exists = (new \yii\db\Query())->from($table)->where(['name' => $columns['name']])->exists($this->db);
+        if (!$exists) {
+            $this->insert($table, $columns);
+        }
     }
 
     public function safeDown()

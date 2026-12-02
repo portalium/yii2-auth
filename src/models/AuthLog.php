@@ -37,6 +37,7 @@ class AuthLog extends ActiveRecord
     public const EVENT_OAUTH_GRANT = 'oauth_grant';
     public const EVENT_SESSION_END = 'session_end';
     public const EVENT_ACCOUNT_DELETE = 'account_delete';
+    public const EVENT_PROVIDER_LINK = 'provider_link';
 
     public const RESULT_OK = 'ok';
     public const RESULT_ERROR = 'error';
@@ -80,6 +81,7 @@ class AuthLog extends ActiveRecord
             self::EVENT_OAUTH_GRANT => 'App access granted',
             self::EVENT_SESSION_END => 'Session ended',
             self::EVENT_ACCOUNT_DELETE => 'Account deleted',
+            self::EVENT_PROVIDER_LINK => 'Sign-in method linked',
         ];
     }
 
