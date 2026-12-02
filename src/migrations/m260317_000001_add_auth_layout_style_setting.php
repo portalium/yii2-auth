@@ -8,7 +8,7 @@ class m260317_000001_add_auth_layout_style_setting extends Migration
 {
     public function safeUp()
     {
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::layout_style',
             'label' => 'Auth Layout Style',
@@ -20,6 +20,15 @@ class m260317_000001_add_auth_layout_style_setting extends Migration
                 'single' => 'Single (Centered Card)',
             ]),
         ]);
+    }
+
+    private function insertSetting(array $columns)
+    {
+        $table = SiteModule::$tablePrefix . 'setting';
+        $exists = (new \yii\db\Query())->from($table)->where(['name' => $columns['name']])->exists($this->db);
+        if (!$exists) {
+            $this->insert($table, $columns);
+        }
     }
 
     public function safeDown()

@@ -10,7 +10,7 @@ class m240917_000002_auth_oauth_settings extends Migration
     public function safeUp()
     {
         // Google OAuth Settings
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::googleClientId',
             'label' => 'Google Client ID',
@@ -20,7 +20,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::googleClientSecret',
             'label' => 'Google Client Secret',
@@ -30,7 +30,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::googleEnabled',
             'label' => 'Google Login Enabled',
@@ -43,7 +43,7 @@ class m240917_000002_auth_oauth_settings extends Migration
         ]);
 
         // GitHub OAuth Settings
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::githubClientId',
             'label' => 'GitHub Client ID',
@@ -53,7 +53,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::githubClientSecret',
             'label' => 'GitHub Client Secret',
@@ -63,7 +63,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::githubEnabled',
             'label' => 'GitHub Login Enabled',
@@ -76,7 +76,7 @@ class m240917_000002_auth_oauth_settings extends Migration
         ]);
 
         // Apple OAuth Settings
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::appleClientId',
             'label' => 'Apple Client ID',
@@ -86,7 +86,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::appleClientSecret',
             'label' => 'Apple Client Secret',
@@ -97,7 +97,7 @@ class m240917_000002_auth_oauth_settings extends Migration
         ]);
 
         // auth::appleTeamId
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::appleTeamId',
             'label' => 'Apple Team ID',
@@ -109,7 +109,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             ])
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::appleKeyId',
             'label' => 'Apple Key ID',
@@ -121,7 +121,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             ])
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::applePrivateKey',
             'label' => 'Apple Private Key',
@@ -134,7 +134,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             ])
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::appleEnabled',
             'label' => 'Apple Login Enabled',
@@ -147,7 +147,7 @@ class m240917_000002_auth_oauth_settings extends Migration
         ]);
 
         // Twitter OAuth Settings
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::twitterClientId',
             'label' => 'Twitter Client ID',
@@ -157,7 +157,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::twitterClientSecret',
             'label' => 'Twitter Client Secret',
@@ -167,7 +167,7 @@ class m240917_000002_auth_oauth_settings extends Migration
             'config' => ''
         ]);
 
-        $this->insert(SiteModule::$tablePrefix . 'setting', [
+        $this->insertSetting([
             'module' => 'auth',
             'name' => 'auth::twitterEnabled',
             'label' => 'Twitter Login Enabled',
@@ -178,6 +178,15 @@ class m240917_000002_auth_oauth_settings extends Migration
                 'help' => 'Enable/Disable Twitter OAuth login'
             ])
         ]);
+    }
+
+    private function insertSetting(array $columns)
+    {
+        $table = SiteModule::$tablePrefix . 'setting';
+        $exists = (new \yii\db\Query())->from($table)->where(['name' => $columns['name']])->exists($this->db);
+        if (!$exists) {
+            $this->insert($table, $columns);
+        }
     }
 
     public function safeDown()
