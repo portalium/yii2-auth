@@ -23,7 +23,7 @@ class AccountStatus
     public const PENDING_APPROVAL = 'pending_approval';
     public const EMAIL_NOT_VERIFIED = 'email_not_verified';
     public const INACTIVE = 'inactive';
-    /** API sign-up waiting for its SMS or email code (SignupVerificationService). */
+    /** Sign-up (web or API) waiting for its SMS or email code (SignupVerificationService). */
     public const VERIFICATION_REQUIRED = 'verification_required';
 
     public const CONTACT_SETTING = 'auth::approval_contact';
@@ -59,7 +59,7 @@ class AccountStatus
             case self::INACTIVE:
                 return Module::t('Your account is not active.');
             case self::VERIFICATION_REQUIRED:
-                return Module::t('Your account is not verified yet. Sign in from the mobile app to get your code by SMS or email.');
+                return Module::t('Your account is not verified yet. Sign in to get your code by SMS or email.');
             case self::EMAIL_NOT_VERIFIED:
                 return ResendVerificationEmailForm::sendTo($user)
                     ? Module::t('Your email address is not verified yet. We sent you a new verification link.')
