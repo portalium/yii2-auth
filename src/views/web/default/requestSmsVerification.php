@@ -24,9 +24,8 @@ try {
     $_layout = 'split';
 }
 
-$_emailVerified = (int) $user->email_verify === User::EMAIL_VERIFY;
 $_alreadyVerified = (int) $user->sms_verified === User::SMS_VERIFY && (string) $user->tel_no !== '';
-$_canSend = $available && $_emailVerified;
+$_canSend = $available;
 $_single = $_layout === 'single';
 $_p = $_single ? 'auth-sl-' : 'auth-';
 $_footer = $_single ? 'auth-sl-footer-text' : 'auth-footer';
@@ -36,8 +35,6 @@ $_footer = $_single ? 'auth-sl-footer-text' : 'auth-footer';
 <?= $this->render('_flash') ?>
 <?php if (!$available) : ?>
     <div class="alert alert-warning py-2 mb-2 small"><?= Html::encode(Module::t('SMS verification is not available.')) ?></div>
-<?php elseif (!$_emailVerified) : ?>
-    <div class="alert alert-warning py-2 mb-2 small"><?= Html::encode(Module::t('Email must be verified before phone verification.')) ?></div>
 <?php endif; ?>
 <?php if ($_alreadyVerified) : ?>
     <div class="alert alert-info py-2 mb-2 small">
@@ -58,6 +55,15 @@ $_footer = $_single ? 'auth-sl-footer-text' : 'auth-footer';
         'required' => true,
     ]) ?>
     <div class="form-text small text-muted auth-sms-hint"><?= Html::encode(Module::t('Use the international format, e.g. +905551234567')) ?></div>
+</div>
+<div class="<?= $_p ?>field mb-2">
+    <label class="<?= $_p ?>label" for="password"><?= Html::encode(Module::t('Password')) ?></label>
+    <?= Html::passwordInput('password', '', [
+        'id' => 'password',
+        'class' => $_p . 'input',
+        'autocomplete' => 'current-password',
+        'required' => true,
+    ]) ?>
 </div>
 <?= Html::submitButton(Module::t('Send Verification Code'), [
     'class' => $_single

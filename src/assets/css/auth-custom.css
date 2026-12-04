@@ -742,3 +742,24 @@
 .auth-sms-hint {
     margin-top: 0.25rem;
 }
+
+/* Sign-up verification: resend / change-number actions are form buttons that must look like the footer links. */
+.auth-link-button {
+    border: 0;
+    background: none;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    color: #1A531C;
+    vertical-align: baseline;
+    cursor: pointer;
+}
+
+.auth-link-button:hover:not(:disabled) {
+    text-decoration: underline;
+}
+
+.auth-link-button:disabled {
+    color: #64748b;
+    cursor: default;
+}

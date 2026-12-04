@@ -124,6 +124,15 @@ class LoginForm extends Model
         return $this->accountMessage;
     }
 
+    /**
+     * The account behind a correct password that could not sign in (getAccountStatus() is set); null otherwise.
+     * The API uses it to hand a waiting sign-up a new verification token.
+     */
+    public function getAccountUser(): ?User
+    {
+        return $this->accountStatus === null ? null : $this->getUser();
+    }
+
     protected function getUser()
     {
         if ($this->_user === null) {

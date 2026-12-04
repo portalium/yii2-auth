@@ -6,8 +6,11 @@ use portalium\base\Event;
 use portalium\auth\components\AuthLogListener;
 use portalium\auth\components\OAuthLegacyLink;
 use portalium\auth\components\RegistrationRequirements;
+use portalium\auth\components\SignupVerificationService;
 use portalium\auth\components\TriggerActions;
+use portalium\user\models\User;
 use portalium\user\Module as UserModule;
+use yii\db\BaseActiveRecord;
 
 class Module extends \portalium\base\Module
 {
@@ -65,6 +68,10 @@ class Module extends \portalium\base\Module
             'extraPatterns' => [
                 'POST request-sms-verification' => 'request-sms-verification',
                 'POST verify-sms-verification' => 'verify-sms-verification',
+                'POST request-email-change' => 'request-email-change',
+                'POST verify-email-change' => 'verify-email-change',
+                'POST signup-verification-send' => 'signup-verification-send',
+                'POST signup-verification-verify' => 'signup-verification-verify',
             ],
         ],
     ];
@@ -87,5 +94,6 @@ class Module extends \portalium\base\Module
         RegistrationRequirements::register();
         Event::on($this::className(), UserModule::EVENT_USER_DELETE_BEFORE, [new TriggerActions(), 'onUserDeleteBefore']);
         Event::on($this::className(), UserModule::EVENT_USER_ANONYMIZE_BEFORE, [new TriggerActions(), 'onUserAnonymizeBefore']);
+        Event::on(User::class, BaseActiveRecord::EVENT_AFTER_UPDATE, [SignupVerificationService::class, 'onUserUpdated']);
     }
 }
