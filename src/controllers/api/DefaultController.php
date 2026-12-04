@@ -42,7 +42,7 @@ use portalium\helpers\RestHelper;
     action: [
         'login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account',
         'request-password-reset', 'reset-password', 'request-sms-verification', 'verify-sms-verification',
-        'request-email-change', 'verify-email-change',
+        'request-email-change', 'verify-email-change', 'signup-verification-send', 'signup-verification-verify',
     ],
     audience: Doc\Operation::PUBLIC,
     method: 'POST',
