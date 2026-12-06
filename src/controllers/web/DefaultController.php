@@ -335,7 +335,7 @@ class DefaultController extends WebController
         $provider = (string) $provider;
         $idUser = (int) Yii::$app->user->id;
         $known = in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true);
-        if (!$known || IdentityConfirmation::provider($idUser) !== $provider) {
+        if (!$known || !IdentityConfirmation::accepts($idUser, $provider)) {
             Yii::$app->session->addFlash('error', Module::t('{provider} is not linked to your account.', [
                 'provider' => $known ? OAuthLink::label($provider) : 'Google/Apple',
             ]));

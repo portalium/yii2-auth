@@ -12,7 +12,7 @@ use portalium\user\models\User;
 /* @var $prefillPhone string */
 /* @var $available bool */
 /* @var $identityConfirmed bool signed in again with the linked Google/Apple identity: no password asked */
-/* @var $provider string|null the provider the account was opened with, offered instead of the password */
+/* @var $provider string|null a linked Google/Apple, offered instead of the password */
 
 $this->title = Module::t('Verify Phone Number');
 
