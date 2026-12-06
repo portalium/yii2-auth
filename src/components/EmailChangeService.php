@@ -25,15 +25,14 @@ class EmailChangeService
 
     /**
      * @param mixed $email
-     * @param mixed $password
-     */
-    public function requestCode($email, $password): array
+     * @param mixed $password     */
+    public function requestCode($email, $password, bool $identityConfirmed = false): array
     {
         $email = is_string($email) ? trim($email) : '';
         if ($email === '' || !(new EmailValidator())->validate($email) || mb_strlen($email) > 255) {
             return self::failure('Enter a valid email address.', 'invalid_email', 422);
         }
-        if (!is_string($password) || $password === '') {
+        if (!$identityConfirmed && (!is_string($password) || $password === '')) {
             return self::failure('Enter your password.', 'password_required', 400);
         }
 
@@ -54,7 +53,7 @@ class EmailChangeService
                 $row->attempts = 0;
                 $row->locked_until = null;
             }
-            if (!$user->validatePassword($password)) {
+            if (!$identityConfirmed && !$user->validatePassword($password)) {
                 $result = $this->countFailure($row, $now, 'The password is incorrect.', 'invalid_password', 403);
                 $transaction->commit();
                 return $result;

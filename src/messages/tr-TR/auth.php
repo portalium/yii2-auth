@@ -442,4 +442,11 @@ return [
     'Send a new code' => 'Yeni kod gönder',
     'Use another number' => 'Başka numara kullan',
     'Enter the number without the leading 0, e.g. 5551234567' => 'Numarayı başında 0 olmadan girin, örneğin 5551234567',
+    'Sign in with Google or Apple again to confirm it is you.' => 'Siz olduğunuzu doğrulamak için Google veya Apple ile yeniden giriş yapın.',
+    'No password? Confirm with {provider}' => 'Şifreniz yok mu? {provider} ile doğrulayın',
+    'Your identity is confirmed. No password is needed.' => 'Kimliğiniz doğrulandı, şifre gerekmiyor.',
+    'Your identity is confirmed with {provider}.' => 'Kimliğiniz {provider} ile doğrulandı.',
+    'This {provider} account is not the one linked to your account.' => 'Bu {provider} hesabı, hesabınıza bağlı olan hesap değil.',
+    'Confirming with {provider} failed or took too long. Please try again.' => '{provider} ile doğrulama yapılamadı ya da süre doldu. Lütfen tekrar deneyin.',
+    '{provider} is not linked to your account.' => '{provider} hesabınıza bağlı değil.',
 ];

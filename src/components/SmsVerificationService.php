@@ -93,14 +93,13 @@ class SmsVerificationService extends Component
      * Step 1 of verification: generate a code and send it to $phone.
      *
      * @param string $phone Phone number in E.164 format, e.g. "+905551234567".
-     * @param mixed  $password The signed-in user's password.
-     * @return array Result array (see class docblock). Possible 'status' values:
+     * @param mixed  $password The signed-in user's password.     * @return array Result array (see class docblock). Possible 'status' values:
      *               'pending'          code generated and SMS accepted by provider
      *               'unknown'          SMS delivery couldn't be confirmed
      *               'already_verified' this phone is already verified for the user
      *               'locked' / 'not_sent' (+ 'error' code) on failures
      */
-    public function requestCode($phone, $password)
+    public function requestCode($phone, $password, bool $identityConfirmed = false)
     {
         // ---------------------------------------------------------------
         // Phase 1: cheap validation (no DB locks yet)
@@ -122,7 +121,7 @@ class SmsVerificationService extends Component
             return $this->failure('User not found.', 'user_not_found', 404);
         }
 
-        if (!is_string($password) || $password === '') {
+        if (!$identityConfirmed && (!is_string($password) || $password === '')) {
             return $this->failure('Enter your password.', 'password_required', 400);
         }
 
@@ -174,7 +173,7 @@ class SmsVerificationService extends Component
                 $verification->locked_until = null;
             }
 
-            if (!$user->validatePassword($password)) {
+            if (!$identityConfirmed && !$user->validatePassword($password)) {
                 $verification = $verification ?: new SmsVerification(['id_user' => $user->id_user, 'last_sent_at' => 0]);
                 $verification->attempts = (int) $verification->attempts + 1;
                 $locked = (int) $verification->attempts >= self::MAX_ATTEMPTS;

@@ -25,6 +25,9 @@ class OAuthLink
     /** Seconds a connect request (the OAuth "state" of the profile's [Link] button) stays valid. */
     public const CONNECT_TTL = 600;
 
+    public const PURPOSE_CONNECT = 'connect';
+    public const PURPOSE_CONFIRM = 'confirm';
+
     /** The identity is already linked to another account. */
     public const ERROR_TAKEN = 'identity_taken';
 
@@ -110,10 +113,10 @@ class OAuthLink
      * Starts linking from the profile: returns the OAuth "state" to send to the provider. The state is kept in the
      * cache, not the session, because Apple returns with a cross-site POST that carries no session cookie.
      */
-    public static function beginConnect(int $idUser, string $provider): string
+    public static function beginConnect(int $idUser, string $provider, string $purpose = self::PURPOSE_CONNECT): string
     {
         $state = Yii::$app->security->generateRandomString(40);
-        Yii::$app->cache->set(self::stateKey($state), ['id_user' => $idUser, 'provider' => $provider], self::CONNECT_TTL);
+        Yii::$app->cache->set(self::stateKey($state), ['id_user' => $idUser, 'provider' => $provider, 'purpose' => $purpose], self::CONNECT_TTL);
 
         return $state;
     }
@@ -142,6 +145,9 @@ class OAuthLink
      */
     public static function finishConnect(array $request, array $userData): ?string
     {
+        if (($request['purpose'] ?? self::PURPOSE_CONNECT) !== self::PURPOSE_CONNECT) {
+            return self::ERROR_EXPIRED;
+        }
         $identity = self::identityOf($userData);
         if ($identity === null || $identity[0] !== $request['provider']) {
             return self::ERROR_EXPIRED;
