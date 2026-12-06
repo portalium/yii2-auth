@@ -20,6 +20,7 @@ use portalium\auth\models\VerifyEmailForm;
 use portalium\auth\components\AuthNotice;
 use portalium\auth\components\AccountStatus;
 use portalium\auth\components\AuthLogger;
+use portalium\auth\components\IdentityConfirmation;
 use portalium\auth\models\AuthLog;
 use portalium\auth\components\OAuthAccount;
 use portalium\auth\components\OAuthClient;
@@ -27,7 +28,9 @@ use portalium\auth\components\OAuthLink;
 use portalium\auth\components\OAuthLoginState;
 use portalium\auth\components\AppleJWTHelper;
 use portalium\auth\components\SmsVerificationService;
+use portalium\auth\components\SignupVerificationService;
 use portalium\auth\models\SmsVerification;
+use portalium\auth\models\SignupVerification;
 
 /**
  * Authentication controller for web interface
@@ -38,6 +41,14 @@ class DefaultController extends WebController
 
     /** The profile page, where Google/Apple are linked and removed. */
     private const PROFILE_ROUTE = '/site/profile/edit';
+
+    private const CONFIRM_RETURN_ROUTE = '/auth/default/request-sms-verification';
+
+    /** Session key of a web sign-up waiting for its codes: ['id_user', 'token', 'sent' (method|null), 'destination', 'tel_no']. */
+    private const SIGNUP_VERIFICATION_SESSION = 'auth.signupVerification';
+
+    /** The web sign-up asks only for the national part of the number; the country code is fixed. */
+    public const SIGNUP_PHONE_PREFIX = '+90';
 
     /**
      * Configure access control and verb filters
@@ -57,12 +68,12 @@ class DefaultController extends WebController
                 'rules' => [
                     [
                         'actions' => ['logout', 'connect-google', 'connect-apple', 'disconnect', 'request-sms-verification',
-                        'verify-sms-verification'],
+                        'verify-sms-verification', 'confirm-identity'],
                         'allow' => true,
                         'roles' => ['@'],
                     ],
                     [
-                        'actions' => ['index', 'login', 'login-google', 'login-apple', 'signup',
+                        'actions' => ['index', 'login', 'login-google', 'login-apple', 'signup', 'signup-verification',
                         'request-password-reset', 'reset-password', 'resend-verification-email', 'verify-email'],
                         'allow' => true,
                         'roles' => ['?'],
@@ -142,6 +153,10 @@ class DefaultController extends WebController
                 Yii::$app->session->set('lang', Yii::$app->setting->getValue('app::language'));
             }
             return $this->goBack();
+        }
+        // The password was correct: a sign-up still waiting for its codes continues where it stopped.
+        if ($model->getAccountStatus() === AccountStatus::VERIFICATION_REQUIRED && $model->getAccountUser() !== null) {
+            return $this->startSignupVerification($model->getAccountUser());
         }
         if ($model->getAccountStatus() !== null) {
             $type = $model->getAccountStatus() === AccountStatus::INACTIVE ? 'warning' : 'info';
@@ -311,6 +326,27 @@ class DefaultController extends WebController
     }
 
     /**
+     * Google/Apple accounts have no password they know; they sign in with the linked identity again instead.
+     * @param string $provider google | apple
+     * @return \yii\web\Response
+     */
+    public function actionConfirmIdentity($provider = '')
+    {
+        $provider = (string) $provider;
+        $idUser = (int) Yii::$app->user->id;
+        $known = in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true);
+        if (!$known || !IdentityConfirmation::accepts($idUser, $provider)) {
+            Yii::$app->session->addFlash('error', Module::t('{provider} is not linked to your account.', [
+                'provider' => $known ? OAuthLink::label($provider) : 'Google/Apple',
+            ]));
+            return $this->redirect([self::CONFIRM_RETURN_ROUTE]);
+        }
+        $state = OAuthLink::beginConnect($idUser, $provider, OAuthLink::PURPOSE_CONFIRM);
+
+        return $this->redirect($provider === OAuthLink::GOOGLE ? $this->googleAuthUrl($state) : $this->appleAuthUrl($state));
+    }
+
+    /**
      * Remove a linked Google/Apple identity from the signed-in account (profile).
      * @return \yii\web\Response
      */
@@ -382,19 +418,23 @@ class DefaultController extends WebController
     /**
      * Ask for an SMS code for a phone number of the signed-in user. The profile page links here with ?tel_no=...
      * to prefill the number; the number is stored only after the code is confirmed (actionVerifySmsVerification).
-     * The service requires a verified email and SMS to be enabled.
+     * The service requires the account password (or a Google/Apple confirmation, actionConfirmIdentity) and SMS to be
+     * enabled.
      * @return string|\yii\web\Response
      */
     public function actionRequestSmsVerification()
     {
         $user = Yii::$app->user->identity;
         $phone = trim((string) Yii::$app->request->get('tel_no', $user->tel_no ?? ''));
+        $confirmed = IdentityConfirmation::remembered((int) $user->id_user);
 
         if (Yii::$app->request->isPost) {
             $phone = trim((string) Yii::$app->request->post('tel_no', ''));
             if ($phone !== '') {
-                $result = (new SmsVerificationService())->requestCode($phone);
+                $result = (new SmsVerificationService())->requestCode($phone, (string) Yii::$app->request->post('password', ''), $confirmed);
                 if (!empty($result['success'])) {
+                    // One confirmation, one number: another one needs signing in again.
+                    IdentityConfirmation::forget();
                     Yii::$app->session->setFlash('success', $result['message'] ?? Module::t('If the number is available, a verification code will be sent.'));
                     if (($result['status'] ?? '') === 'already_verified') {
                         return $this->redirect([self::PROFILE_ROUTE]);
@@ -409,6 +449,8 @@ class DefaultController extends WebController
             'user' => $user,
             'prefillPhone' => $phone,
             'available' => SmsVerificationService::isAvailable(),
+            'identityConfirmed' => $confirmed,
+            'provider' => IdentityConfirmation::provider((int) $user->id_user),
         ]);
     }
 
@@ -474,9 +516,19 @@ class DefaultController extends WebController
             }
         }
         $posted = $model->load(Yii::$app->request->post());
+        // Sites that approve new accounts by hand keep the emailed link; the codes would only end in the same wait.
+        $byCode = SignupVerificationService::requiredMethods() !== []
+            && VerifyEmailForm::registrationStatus() === User::STATUS_ACTIVE;
         if (Yii::$app->setting->getValue('auth::web_signup') || $model->invitationSigned()) {
             if ($posted) {
-                if ($user = $model->signup()) {
+                if ($user = $model->signup($byCode ? false : null)) {
+                    if (
+                        $byCode && (int) $user->status === User::STATUS_ACTIVE
+                        && SignupVerificationService::appliesToSignup($model->invitationMatched())
+                    ) {
+                        Yii::$app->session->removeFlash('success');
+                        return $this->startSignupVerification($user);
+                    }
                     if ((int) $user->status === User::STATUS_ACTIVE && Yii::$app->getUser()->login($user)) {
                         if ($model->invitationMatched()) {
                             return $this->redirect(['/workspace/invitation/accept', 'token' => $model->invitationToken()]);
@@ -499,6 +551,126 @@ class DefaultController extends WebController
                 'model' => $model,
             ]);
         }
+        return $this->goHome();
+    }
+
+    /**
+     * Web sign-up confirmation by code (SignupVerificationService, same rules as the API): the required channels are
+     * asked one after the other, email first. The verification token never leaves the session.
+     * @return string|\yii\web\Response
+     */
+    public function actionSignupVerification()
+    {
+        $session = Yii::$app->session;
+        $state = $session->get(self::SIGNUP_VERIFICATION_SESSION);
+        $user = is_array($state) ? User::findOne((int) ($state['id_user'] ?? 0)) : null;
+        if ($user === null || !SignupVerificationService::isPending($user)) {
+            $session->remove(self::SIGNUP_VERIFICATION_SESSION);
+            AuthNotice::set('info', Module::t('Sign in to continue verifying your account.'));
+            return $this->redirect(['/auth/default/login']);
+        }
+        $remaining = SignupVerificationService::remainingMethods($user);
+        $method = $remaining[0];
+        $service = new SignupVerificationService();
+        $request = Yii::$app->request;
+
+        if ($request->isPost) {
+            $step = (string) $request->post('step', '');
+            $result = [];
+            if ($step === 'send') {
+                $telNo = $method === SignupVerificationService::METHOD_SMS
+                    ? self::SIGNUP_PHONE_PREFIX . ltrim((string) preg_replace('/\D+/', '', (string) $request->post('tel_no', '')), '0')
+                    : null;
+                $result = $service->send($state['token'], $method, $telNo);
+                if (!empty($result['success'])) {
+                    $state = ['sent' => $method, 'destination' => $result['destination'], 'tel_no' => $telNo] + $state;
+                    $session->setFlash('success', $result['message']);
+                } else {
+                    $state['tel_no'] = $telNo ?? ($state['tel_no'] ?? null);
+                    $session->setFlash('error', $result['message']);
+                }
+            } elseif ($step === 'change-number') {
+                $state['sent'] = null;
+            } elseif ($step === 'verify') {
+                $result = $service->verify($state['token'], trim((string) $request->post('code', '')));
+                if (!empty($result['success'])) {
+                    return $this->finishSignupVerificationStep($result);
+                }
+                $message = $result['message'];
+                if (isset($result['attempts_left'])) {
+                    $message .= ' ' . Module::t('{count} attempts left.', ['count' => (int) $result['attempts_left']]);
+                }
+                if (($result['error'] ?? '') === 'phone_unavailable') {
+                    $state['sent'] = null;
+                }
+                $session->setFlash('error', $message);
+            }
+            if (($result['error'] ?? '') === 'invalid_token') {
+                $session->remove(self::SIGNUP_VERIFICATION_SESSION);
+                AuthNotice::set('warning', (string) $result['message']);
+                return $this->redirect(['/auth/default/login']);
+            }
+            $session->set(self::SIGNUP_VERIFICATION_SESSION, $state);
+            return $this->redirect(['/auth/default/signup-verification']);
+        }
+
+        $required = SignupVerificationService::requiredMethods();
+        $row = SignupVerification::findOne(['id_user' => $user->id_user]);
+        $resendIn = $row !== null && (int) $row->last_sent_at > 0
+            ? max(0, SignupVerificationService::RESEND_INTERVAL - (time() - (int) $row->last_sent_at))
+            : 0;
+        return $this->render('signupVerification', [
+            'resendIn' => $resendIn,
+            'method' => $method,
+            'codeSent' => ($state['sent'] ?? null) === $method,
+            'destination' => (string) ($state['destination'] ?? ''),
+            'maskedEmail' => SignupVerificationService::mask(SignupVerificationService::METHOD_EMAIL, (string) $user->email),
+            'telNo' => (string) ($state['tel_no'] ?? ''),
+            'step' => count($required) - count($remaining) + 1,
+            'steps' => count($required),
+            'smsAvailable' => SmsVerificationService::isAvailable(),
+        ]);
+    }
+
+    /**
+     * A new token retires any earlier one, e.g. a page left open in another browser.
+     */
+    private function startSignupVerification(User $user): \yii\web\Response
+    {
+        $verification = SignupVerificationService::start($user);
+        Yii::$app->session->set(self::SIGNUP_VERIFICATION_SESSION, [
+            'id_user' => (int) $user->id_user,
+            'token' => $verification['token'],
+            'sent' => null,
+            'destination' => null,
+            'tel_no' => null,
+        ]);
+        return $this->redirect(['/auth/default/signup-verification']);
+    }
+
+    /**
+     * @param array $result a successful SignupVerificationService::verify() result
+     */
+    private function finishSignupVerificationStep(array $result): \yii\web\Response
+    {
+        $session = Yii::$app->session;
+        if (!empty($result['remaining'])) {
+            $state = $session->get(self::SIGNUP_VERIFICATION_SESSION);
+            $session->set(self::SIGNUP_VERIFICATION_SESSION, ['sent' => null, 'destination' => null] + $state);
+            $session->setFlash('success', Module::t('Verified. Now confirm the remaining step.'));
+            return $this->redirect(['/auth/default/signup-verification']);
+        }
+
+        $session->remove(self::SIGNUP_VERIFICATION_SESSION);
+        if (empty($result['active'])) {
+            AuthNotice::set('info', AccountStatus::approvalMessage());
+            return $this->redirect(['/auth/default/login']);
+        }
+        Yii::$app->user->login($result['user']);
+        if (Yii::$app->setting->getValue('app::language')) {
+            $session->set('lang', Yii::$app->setting->getValue('app::language'));
+        }
+        $session->setFlash('success', Module::t('Your account is verified.'));
         return $this->goHome();
     }
 
@@ -621,40 +793,7 @@ class DefaultController extends WebController
      */
     private function processAppleIdToken($idToken, $userParam = null, bool $requireEmail = true)
     {
-        $appleHelper = Yii::createObject([
-            'class' => AppleJWTHelper::class,
-            'teamId' => Yii::$app->setting->getValue('auth::appleTeamId'),
-            'keyId' => Yii::$app->setting->getValue('auth::appleKeyId'),
-            'clientId' => Yii::$app->setting->getValue('auth::appleClientId'),
-        ]);
-
-        $tokenData = $appleHelper->decodeIdToken($idToken);
-
-        if (!$tokenData || empty($tokenData['sub']) || ($requireEmail && empty($tokenData['email']))) {
-            return false;
-        }
-
-        $userData = [
-            'apple_id' => $tokenData['sub'],
-            'email' => $tokenData['email'] ?? '',
-            'email_verified' => $tokenData['email_verified'] ?? false,
-            'nonce' => $tokenData['nonce'] ?? null,
-            'name' => '',
-            'given_name' => '',
-            'family_name' => '',
-            'picture' => '',
-        ];
-
-        if ($userParam) {
-            $user = is_string($userParam) ? json_decode($userParam, true) : $userParam;
-            if (isset($user['name'])) {
-                $userData['given_name'] = $user['name']['firstName'] ?? '';
-                $userData['family_name'] = $user['name']['lastName'] ?? '';
-                $userData['name'] = trim($userData['given_name'] . ' ' . $userData['family_name']);
-            }
-        }
-
-        return $userData;
+        return IdentityConfirmation::appleUserData($idToken, $userParam, $requireEmail);
     }
 
     /**
@@ -756,6 +895,9 @@ class DefaultController extends WebController
      */
     private function finishConnect(array $connect, array $userData)
     {
+        if (self::isConfirm($connect)) {
+            return $this->finishConfirm($connect, $userData);
+        }
         $error = OAuthLink::finishConnect($connect, $userData);
         if ($error !== null) {
             Yii::$app->session->addFlash('error', OAuthLink::errorMessage($error, $connect['provider']));
@@ -781,8 +923,35 @@ class DefaultController extends WebController
         return $this->redirect([self::PROFILE_ROUTE]);
     }
 
+    // The state's id_user is checked too: a state started by another account in this browser must not confirm this one.
+    private function finishConfirm(array $connect, array $userData)
+    {
+        $user = Yii::$app->user->identity;
+        $provider = (string) $connect['provider'];
+        $label = ['provider' => OAuthLink::label($provider)];
+        if ($user !== null && (int) $user->id_user === (int) $connect['id_user'] && IdentityConfirmation::matches($user, $provider, $userData)) {
+            IdentityConfirmation::remember((int) $user->id_user);
+            Yii::$app->session->addFlash('success', Module::t('Your identity is confirmed with {provider}.', $label));
+        } else {
+            Yii::$app->session->addFlash('error', Module::t('This {provider} account is not the one linked to your account.', $label));
+        }
+
+        return $this->redirect([self::CONFIRM_RETURN_ROUTE]);
+    }
+
+    private static function isConfirm(?array $connect): bool
+    {
+        return $connect !== null && ($connect['purpose'] ?? OAuthLink::PURPOSE_CONNECT) === OAuthLink::PURPOSE_CONFIRM;
+    }
+
     private function oauthFailed(?array $connect, string $message)
     {
+        if (self::isConfirm($connect)) {
+            Yii::$app->session->addFlash('error', Module::t('Confirming with {provider} failed or took too long. Please try again.', [
+                'provider' => OAuthLink::label($connect['provider']),
+            ]));
+            return $this->redirect([self::CONFIRM_RETURN_ROUTE]);
+        }
         if ($connect !== null) {
             Yii::$app->session->addFlash('error', OAuthLink::errorMessage(OAuthLink::ERROR_EXPIRED, $connect['provider']));
             return $this->redirect([self::PROFILE_ROUTE]);

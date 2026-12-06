@@ -14,8 +14,6 @@ use portalium\auth\models\SignupForm;
 use portalium\user\models\User;
 use portalium\user\components\UserDeleter;
 use portalium\user\components\UserDeleteException;
-use portalium\auth\components\OAuthClient;
-use portalium\auth\components\AppleJWTHelper;
 use portalium\auth\components\AppleTokenRevoker;
 use portalium\auth\components\ProviderAccount;
 use portalium\auth\components\LoginThrottle;
@@ -26,7 +24,10 @@ use portalium\auth\components\ApiAccess;
 use portalium\auth\components\OAuthAccount;
 use portalium\auth\components\OAuthLink;
 use portalium\auth\components\RegistrationRequirements;
+use portalium\auth\components\EmailChangeService;
+use portalium\auth\components\IdentityConfirmation;
 use portalium\auth\components\SmsVerificationService;
+use portalium\auth\components\SignupVerificationService;
 use portalium\auth\Module;
 use portalium\auth\models\PasswordResetRequestForm;
 use portalium\auth\models\ResetPasswordForm;
@@ -40,6 +41,7 @@ use portalium\helpers\RestHelper;
     action: [
         'login', 'signup', 'google-signin', 'apple-signin', 'connect', 'disconnect', 'profile', 'delete-account',
         'request-password-reset', 'reset-password', 'request-sms-verification', 'verify-sms-verification',
+        'request-email-change', 'verify-email-change', 'signup-verification-send', 'signup-verification-verify',
     ],
     audience: Doc\Operation::PUBLIC,
     method: 'POST',
@@ -55,14 +57,36 @@ class DefaultController extends Controller
         'last_name' => 'string?',
         'access_token' => 'string - Only for an active, signed-in account; send it as `Authorization: Bearer <token>`',
     ];
-    private const DOC_STATUS = 'enum:active,pending_approval,email_not_verified,inactive,api_login_disabled,api_signup_disabled,'
-        . 'provider_email_not_verified - Machine-readable result';
+    private const DOC_STATUS = 'enum:active,pending_approval,email_not_verified,verification_required,inactive,api_login_disabled,'
+        . 'api_signup_disabled,provider_email_not_verified - Machine-readable result';
+    private const DOC_VERIFICATION = [
+        'token' => 'string - Sign-up verification token: only for signup-verification-send / -verify, not a login token',
+        'required' => 'array - Channels the site requires (site::verifyEmail, site::verifyPhone): email, sms',
+        'remaining' => 'array - Required channels not confirmed yet; ask for a code for each, in this order',
+        'expires_in' => 'integer - Seconds the token stays valid; after that, sign in again to get a new one',
+    ];
+    private const DOC_SIGNUP_CODE = [
+        'success' => 'boolean',
+        'error' => 'string? - On failure: invalid_token, invalid_method, method_not_required, invalid_phone_number, sms_disabled, '
+            . 'resend_too_soon, send_rate_limited, destination_rate_limited, too_many_attempts, sms_not_sent, email_not_sent, '
+            . 'code_expired, invalid_code, phone_unavailable',
+        'message' => 'string - In the user\'s language; can be shown as is',
+        'retry_after' => 'integer? - Seconds to wait before the next try',
+        'method' => 'string? - sms | email (send)',
+        'destination' => 'string? - Masked phone or email the code went to (send)',
+        'expires_in' => 'integer? - Seconds the code stays valid (send)',
+        'resend_in' => 'integer? - Seconds before another code can be requested (send)',
+        'attempts_left' => 'integer? - With invalid_code',
+        'status' => 'string? - active (verify)',
+        'user' => 'object? - Signed-in user with access_token (verify)',
+    ];
     private const DOC_SIGNED_IN = [
         'success' => 'boolean',
         'status' => self::DOC_STATUS,
         'message' => 'string - In the user\'s language; can be shown as is',
         'approval_contact' => 'string? - Only with pending_approval: address to contact the administrator',
         'is_new_user' => 'boolean - Google/Apple only',
+        'verification' => self::DOC_VERIFICATION,
         'user' => self::DOC_USER,
         'registration_required' => 'boolean - A required document is not accepted yet: show the "complete registration" step',
         'registration_items' => 'array - {key, label, url, required, accepted} per document',
@@ -72,6 +96,7 @@ class DefaultController extends Controller
         'status' => self::DOC_STATUS,
         'message' => 'string',
         'approval_contact' => 'string?',
+        'verification' => self::DOC_VERIFICATION,
         'errors' => 'object - Field => messages',
     ];
     private const DOC_ACCOUNT_EXISTS = [
@@ -92,6 +117,23 @@ class DefaultController extends Controller
         'expires_in' => 'integer? - Seconds the code stays valid',
         'tel_no' => 'string? - Only when verified',
         'sms_verified' => 'integer? - Only when verified',
+    ];
+
+    private const DOC_PROVIDER_PROOF = 'Accounts with a linked Google or Apple identity, however they were opened, may send `provider` '
+        . '(the linked one) and a fresh `id_token` of that identity instead of the password: signed in again within the last 10 minutes.';
+
+    private const DOC_IDENTITY_REFUSED = 'Wrong password (`invalid_password`), or the token is not a fresh one of the linked identity '
+        . '(`identity_not_confirmed`).';
+
+    private const DOC_EMAIL_CHANGE = [
+        'success' => 'boolean',
+        'status' => 'enum:pending,verified? - On success',
+        'error' => 'string? - On failure: invalid_email, password_required, invalid_password, identity_not_confirmed, same_email, email_unavailable, '
+            . 'resend_too_soon, send_rate_limited, too_many_attempts, email_not_sent, code_not_found, code_expired, invalid_code',
+        'message' => 'string - In the user\'s language; can be shown as is',
+        'retry_after' => 'integer? - Seconds to wait before the next try',
+        'expires_in' => 'integer? - Seconds the code stays valid',
+        'email' => 'string? - The new address, when changed',
     ];
 
     /**
@@ -124,7 +166,10 @@ class DefaultController extends Controller
         // profile: Bearer API key authentication; the `novavision login` CLI uses this
         $behaviors['authenticator'] = [
             'class' => HttpBearerAuth::class,
-            'only' => ['profile', 'connect', 'disconnect', 'delete-account', 'request-sms-verification', 'verify-sms-verification'],
+            'only' => [
+                'profile', 'connect', 'disconnect', 'delete-account', 'request-sms-verification', 'verify-sms-verification',
+                'request-email-change', 'verify-email-change',
+            ],
         ];
         // The CORS preflight (OPTIONS) must be answered before authentication runs
         $behaviors = ['corsFilter' => $behaviors['corsFilter']] + $behaviors;
@@ -181,8 +226,12 @@ class DefaultController extends Controller
         if ($model->getAccountStatus() !== null) {
             Yii::$app->response->statusCode = 403;
             $message = (string) $model->getAccountMessage();
-            return ['success' => false] + $this->statusFields($model->getAccountStatus(), $message)
-                + ['errors' => ['password' => [$message]]];
+            $refused = ['success' => false] + $this->statusFields($model->getAccountStatus(), $message);
+            // The password was correct: a sign-up still waiting for its code gets a new token to continue.
+            if ($model->getAccountStatus() === AccountStatus::VERIFICATION_REQUIRED && $model->getAccountUser() !== null) {
+                $refused['verification'] = SignupVerificationService::start($model->getAccountUser());
+            }
+            return $refused + ['errors' => ['password' => [$message]]];
         }
 
         Yii::$app->response->statusCode = 401;
@@ -218,6 +267,15 @@ class DefaultController extends Controller
         $model = new SignupForm();
 
         if ($model->load(Yii::$app->request->getBodyParams(), '') && ($user = $model->signup(false))) {
+            if ((int) $user->status === User::STATUS_ACTIVE && SignupVerificationService::appliesToSignup($model->invitationMatched())) {
+                return [
+                    'success' => true,
+                    'status' => AccountStatus::VERIFICATION_REQUIRED,
+                    'message' => AccountStatus::inactiveMessage($user),
+                    'verification' => SignupVerificationService::start($user),
+                    'user' => $this->userFields($user, false),
+                ];
+            }
             if ((int) $user->status !== User::STATUS_ACTIVE) {
                 return ['success' => true] + $this->inactiveFields($user) + ['user' => $this->userFields($user, false)];
             }
@@ -449,6 +507,10 @@ class DefaultController extends Controller
         'created_at' => 'string', 'updated_at' => 'string',
         'tel_no' => 'string? - E.164 phone number', 'sms_verified' => 'integer - 10 = the phone number was confirmed by SMS, 20 = not confirmed',
         'linked_providers' => 'array - Linked sign-in providers (`google`, `apple`); with `apple`, account deletion asks Apple for a fresh code',
+        'confirm_provider' => 'enum:google,apple? - The provider a phone/email change accepts instead of the password (a linked '
+            . 'one, Google first); null: the password is asked',
+        'confirm_providers' => 'array - Every provider a phone/email change or account deletion accepts instead of the password '
+            . '(linked and enabled: `google`, `apple`); empty: the password is asked',
     ]])]
     public function actionProfile()
     {
@@ -475,6 +537,8 @@ class DefaultController extends Controller
                 'tel_no' => $user->tel_no,
                 'sms_verified' => (int) $user->sms_verified,
                 'linked_providers' => array_keys(OAuthLink::identities((int) $user->id_user)),
+                'confirm_provider' => IdentityConfirmation::provider((int) $user->id_user),
+                'confirm_providers' => IdentityConfirmation::providers((int) $user->id_user),
             ]
         ];
     }
@@ -486,14 +550,23 @@ class DefaultController extends Controller
      */
     #[Doc\Operation(
         summary: 'Send an SMS verification code',
-        description: 'Signed in (Bearer); the email address must be verified. Sends a 6-digit code valid for 5 minutes to `tel_no`. '
-            . 'The same answer is returned when the number belongs to another account (no SMS is sent then). Off unless the '
-            . 'administrator enables SMS (`sms_disabled`).',
+        description: 'Signed in (Bearer). Adds or changes the phone number: the account password is required, then a 6-digit code '
+            . 'valid for 5 minutes goes to `tel_no`. A wrong password counts as a wrong code (5 lock for 15 minutes). '
+            . self::DOC_PROVIDER_PROOF . ' The same answer is returned when the number belongs to another account (no '
+            . 'SMS is sent then). Off unless the administrator enables SMS (`sms_disabled`).',
     )]
-    #[Doc\Body(fields: ['tel_no' => 'string - E.164 phone number, e.g. +905551234567'], required: ['tel_no'])]
+    #[Doc\Body(
+        fields: [
+            'tel_no' => 'string - E.164 phone number, e.g. +905551234567',
+            'password' => 'string? - The account password; or send provider and id_token',
+            'provider' => 'enum:google,apple? - With id_token, instead of password',
+            'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
+        ],
+        required: ['tel_no'],
+    )]
     #[Doc\Response(200, 'Code sent, delivery uncertain, or the number is already verified.', fields: self::DOC_SMS_RESULT)]
-    #[Doc\Response(400, 'tel_no missing.', fields: self::DOC_SMS_RESULT)]
-    #[Doc\Response(403, 'Email not verified.', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(400, 'tel_no missing, or neither password nor provider token sent (`password_required`).', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(403, self::DOC_IDENTITY_REFUSED, fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(422, 'Invalid phone number.', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(429, 'Wait before the next code, hourly limit reached or locked after wrong codes.', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(503, 'SMS is disabled or the message could not be sent.', fields: self::DOC_SMS_RESULT)]
@@ -509,7 +582,9 @@ class DefaultController extends Controller
             ];
         }
 
-        return $this->smsResult((new SmsVerificationService())->requestCode(trim($telNo)));
+        return $this->contactChange(static function ($password, bool $confirmed) use ($telNo) {
+            return (new SmsVerificationService())->requestCode(trim($telNo), $password, $confirmed);
+        });
     }
 
     /**
@@ -519,8 +594,8 @@ class DefaultController extends Controller
      */
     #[Doc\Operation(
         summary: 'Confirm the SMS verification code',
-        description: 'Signed in (Bearer). On success the number is saved as the user\'s `tel_no` with `sms_verified` = 10. Five wrong codes '
-            . 'lock verification for 15 minutes.',
+        description: 'Signed in (Bearer). On success the number is saved as the user\'s `tel_no` with `sms_verified` = 10 and the '
+            . 'account email is told about the change. Five wrong codes lock verification for 15 minutes.',
     )]
     #[Doc\Body(fields: ['code' => 'string - The 6-digit code from the SMS'], required: ['code'])]
     #[Doc\Response(200, 'Verified.', fields: self::DOC_SMS_RESULT)]
@@ -540,6 +615,144 @@ class DefaultController extends Controller
         }
 
         return $this->smsResult((new SmsVerificationService())->verifyCode(trim($code)));
+    }
+
+    /**
+     * Step 1 of an email change (EmailChangeService::requestCode).
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Request an email change',
+        description: 'Signed in (Bearer). The account password and the new address are required; a 6-digit code valid for 5 minutes '
+            . 'goes to the new address. The email does not change until the code is confirmed. A wrong password counts as a wrong '
+            . 'code (5 lock for 15 minutes). ' . self::DOC_PROVIDER_PROOF,
+    )]
+    #[Doc\Body(fields: [
+        'email' => 'string - The new email address',
+        'password' => 'string? - The account password; or send provider and id_token',
+        'provider' => 'enum:google,apple? - With id_token, instead of password',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
+    ], required: ['email'])]
+    #[Doc\Response(200, 'Code sent to the new address.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(400, 'Neither password nor provider token sent (`password_required`).', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(403, self::DOC_IDENTITY_REFUSED, fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(422, 'Invalid address, the current address, or an address of another account.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(429, 'Too soon, hourly limit reached or locked after wrong attempts.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(503, 'The email could not be sent.', fields: self::DOC_EMAIL_CHANGE)]
+    public function actionRequestEmailChange()
+    {
+        $email = Yii::$app->request->getBodyParam('email');
+
+        return $this->contactChange(static function ($password, bool $confirmed) use ($email) {
+            return (new EmailChangeService())->requestCode($email, $password, $confirmed);
+        });
+    }
+
+    /**
+     * Step 2 of an email change (EmailChangeService::verifyCode).
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Confirm the email change',
+        description: 'Signed in (Bearer). A correct code saves the new address as verified and tells the old address about the change. '
+            . 'Five wrong codes lock for 15 minutes.',
+    )]
+    #[Doc\Body(fields: ['code' => 'string - The 6-digit code from the email'], required: ['code'])]
+    #[Doc\Response(200, 'Email changed.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(422, 'Wrong or expired code, no code requested, or the address was taken meanwhile.', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(429, 'Locked after too many wrong attempts.', fields: self::DOC_EMAIL_CHANGE)]
+    public function actionVerifyEmailChange()
+    {
+        $code = Yii::$app->request->getBodyParam('code');
+
+        return $this->smsResult((new EmailChangeService())->verifyCode(is_string($code) ? trim($code) : $code));
+    }
+
+    /**
+     * Send the sign-up code by SMS or email (SignupVerificationService::send). No Bearer: the account is not active yet.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Send the sign-up verification code',
+        description: 'For an account whose sign-up or login answered `verification_required`. `method` is one of '
+            . '`verification.remaining`: `email` (the sign-up address) or `sms` (with `tel_no`). A 6-digit code valid for 5 minutes '
+            . 'is sent; a new one can be requested after 60 s, at most 5 an hour. When the number belongs to another account the '
+            . 'answer is the same but no SMS is sent.',
+    )]
+    #[Doc\Body(
+        fields: [
+            'token' => 'string - verification.token from sign-up or login',
+            'method' => 'string - sms | email',
+            'tel_no' => 'string? - E.164 phone number, required for sms, e.g. +905551234567',
+        ],
+        required: ['token', 'method'],
+    )]
+    #[Doc\Response(200, 'Code sent.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(401, 'Token unknown or expired: sign in again.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(422, 'Invalid method or phone number.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(429, 'Too soon, hourly limit reached or locked after wrong codes.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(503, 'SMS disabled, or the SMS/email could not be sent.', fields: self::DOC_SIGNUP_CODE)]
+    public function actionSignupVerificationSend()
+    {
+        $request = Yii::$app->request;
+        $telNo = $request->getBodyParam('tel_no');
+
+        return $this->smsResult((new SignupVerificationService())->send(
+            $request->getBodyParam('token'),
+            $request->getBodyParam('method'),
+            is_string($telNo) ? trim($telNo) : $telNo
+        ));
+    }
+
+    /**
+     * Confirm the sign-up code; on success the account is active and signed in.
+     *
+     * @return array
+     */
+    #[Doc\Operation(
+        summary: 'Confirm the sign-up verification code',
+        description: 'A correct code marks its channel as verified (`tel_no` + `sms_verified`, or the email). While another required '
+            . 'channel remains the answer is `verification_required` with `verification.remaining` and the same token; after the last '
+            . 'one the account is active and the user comes with `access_token`. Five wrong codes lock for 15 minutes.',
+    )]
+    #[Doc\Body(fields: ['token' => 'string - verification.token', 'code' => 'string - The 6-digit code'], required: ['token', 'code'])]
+    #[Doc\Response(200, 'Verified and signed in.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(401, 'Token unknown or expired: sign in again.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(422, 'Wrong or expired code, or the number cannot be used.', fields: self::DOC_SIGNUP_CODE)]
+    #[Doc\Response(429, 'Locked after too many wrong codes.', fields: self::DOC_SIGNUP_CODE)]
+    public function actionSignupVerificationVerify()
+    {
+        $request = Yii::$app->request;
+        $code = $request->getBodyParam('code');
+        $result = (new SignupVerificationService())->verify($request->getBodyParam('token'), is_string($code) ? trim($code) : $code);
+        if (empty($result['success'])) {
+            return $this->smsResult($result);
+        }
+
+        $user = $result['user'];
+        if (!empty($result['remaining'])) {
+            return [
+                'success' => true,
+                'status' => AccountStatus::VERIFICATION_REQUIRED,
+                'message' => Module::t('Verified. Now confirm the remaining step.'),
+                'verification' => ['remaining' => $result['remaining']],
+                'user' => $this->userFields($user, false),
+            ];
+        }
+        if (empty($result['active'])) {
+            return ['success' => true] + $this->inactiveFields($user) + ['user' => $this->userFields($user, false)];
+        }
+        Yii::$app->user->login($user, 3600 * 24 * 30);
+
+        return [
+            'success' => true,
+            'status' => AccountStatus::ACTIVE,
+            'message' => Module::t('Your account is verified.'),
+            'user' => $this->userFields($user, true),
+        ] + RegistrationRequirements::apiFields($user);
     }
 
     /**
@@ -569,7 +782,8 @@ class DefaultController extends Controller
         description: 'Signed in (Bearer). Permanently closes the account: name, email, phone, sign-in methods, sessions, workspace '
             . 'memberships and roles are deleted and the access token stops working; this cannot be undone. Apps, datasets and other work '
             . 'the user created in workspaces are not deleted. Ask the user to confirm first and send `confirm: true`, together with a proof '
-            . 'of identity: `password`, or `provider` and a fresh `id_token` of a Google/Apple identity linked to the account. If the user '
+            . 'of identity: `password`, or (accounts with a linked Google/Apple) `provider` and a fresh `id_token` as in the phone '
+            . 'change. If the user '
             . 'owns a workspace that has other members the answer is 422 with the reason and nothing changes. If Apple is linked, also send '
             . 'the `authorizationCode` of the fresh Sign in with Apple as `apple_authorization_code` (valid for about 5 minutes): the '
             . 'app\'s Apple tokens are then revoked, as Apple requires. A failed revoke does not stop the deletion; `apple_revoked` '
@@ -655,27 +869,50 @@ class DefaultController extends Controller
      */
     private function identityConfirmed(User $user): bool
     {
-        $request = Yii::$app->request;
-        $password = (string) $request->getBodyParam('password', '');
+        $password = (string) Yii::$app->request->getBodyParam('password', '');
         if ($password !== '') {
             return $this->passwordConfirmed($user, $password);
         }
 
+        return $this->providerConfirmed($user) === true;
+    }
+
+    // null when no Google/Apple proof was sent: the service then asks for the password as before.
+    private function providerConfirmed(User $user): ?bool
+    {
+        $request = Yii::$app->request;
         $provider = (string) $request->getBodyParam('provider', '');
         $idToken = (string) $request->getBodyParam('id_token', '');
-        if (!in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true) || $idToken === '') {
-            return false;
+        if ($provider === '' && $idToken === '') {
+            return null;
         }
-        try {
-            $userData = $provider === OAuthLink::GOOGLE ? $this->verifyGoogleIdToken($idToken) : $this->processAppleIdToken($idToken, null, false);
-        } catch (\Throwable $e) {
-            Yii::error('Account delete identity check failed: ' . $e->getMessage(), 'oauth');
-            $userData = false;
-        }
-        $identity = $userData ? OAuthLink::identityOf($userData) : null;
-        $linked = OAuthLink::identities((int) $user->id_user)[$provider]['provider_id'] ?? null;
 
-        return $identity !== null && $identity[0] === $provider && $linked !== null && hash_equals((string) $linked, $identity[1]);
+        return IdentityConfirmation::byProviderToken($user, $provider, $idToken);
+    }
+
+    /**
+     * A password still goes to the service, which counts wrong ones; only without it does a Google/Apple proof count.
+     *
+     * @param callable $request function ($password, bool $confirmed): array
+     */
+    private function contactChange(callable $request): array
+    {
+        $user = Yii::$app->user->identity;
+        $password = Yii::$app->request->getBodyParam('password');
+        if (is_string($password) && $password !== '') {
+            return $this->smsResult($request($password, false));
+        }
+        $confirmed = $this->providerConfirmed($user);
+        if ($confirmed === false) {
+            Yii::$app->response->statusCode = 403;
+            return [
+                'success' => false,
+                'error' => 'identity_not_confirmed',
+                'message' => Module::t('Sign in with Google or Apple again to confirm it is you.'),
+            ];
+        }
+
+        return $this->smsResult($request($password, $confirmed === true));
     }
 
     /**
@@ -787,53 +1024,12 @@ class DefaultController extends Controller
      */
     private function verifyGoogleIdToken(string $idToken)
     {
-        $client = Yii::createObject([
-            'class' => OAuthClient::class,
-            'clientId' => Yii::$app->setting->getValue('auth::googleClientId'),
-            'clientIds' => [
-                Yii::$app->setting->getValue('auth::googleClientId'),
-                'xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxx.apps.googleusercontent.com'
-            ],
-            'provider' => 'google',
-        ]);
-
-        return $client->verifyIdToken($idToken);
+        return IdentityConfirmation::googleUserData($idToken);
     }
 
     private function processAppleIdToken($idToken, $userParam = null, bool $requireEmail = true)
     {
-        $appleHelper = Yii::createObject([
-            'class' => AppleJWTHelper::class,
-            'teamId' => Yii::$app->setting->getValue('auth::appleTeamId'),
-            'keyId' => Yii::$app->setting->getValue('auth::appleKeyId'),
-            'clientId' => Yii::$app->setting->getValue('auth::appleClientId'),
-        ]);
-
-        $tokenData = $appleHelper->decodeIdToken($idToken);
-        if (!$tokenData || empty($tokenData['sub']) || ($requireEmail && empty($tokenData['email']))) {
-            return false;
-        }
-
-        $userData = [
-            'apple_id' => $tokenData['sub'],
-            'email' => $tokenData['email'] ?? '',
-            'email_verified' => $tokenData['email_verified'] ?? false,
-            'name' => '',
-            'given_name' => '',
-            'family_name' => '',
-            'picture' => '',
-        ];
-
-        if ($userParam) {
-            $user = is_string($userParam) ? json_decode($userParam, true) : $userParam;
-            if (isset($user['name'])) {
-                $userData['given_name'] = $user['name']['firstName'] ?? '';
-                $userData['family_name'] = $user['name']['lastName'] ?? '';
-                $userData['name'] = trim($userData['given_name'] . ' ' . $userData['family_name']);
-            }
-        }
-
-        return $userData;
+        return IdentityConfirmation::appleUserData($idToken, $userParam, $requireEmail);
     }
 
     /**

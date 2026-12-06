@@ -2,6 +2,7 @@
 
 use yii\helpers\Html;
 use portalium\auth\Module;
+use portalium\auth\components\OAuthLink;
 use portalium\auth\bundles\AuthAsset;
 use portalium\theme\bundles\IconAsset;
 use portalium\user\models\User;
@@ -10,6 +11,8 @@ use portalium\user\models\User;
 /* @var $user portalium\user\models\User */
 /* @var $prefillPhone string */
 /* @var $available bool */
+/* @var $identityConfirmed bool signed in again with the linked Google/Apple identity: no password asked */
+/* @var $provider string|null a linked Google/Apple, offered instead of the password */
 
 $this->title = Module::t('Verify Phone Number');
 
@@ -24,9 +27,8 @@ try {
     $_layout = 'split';
 }
 
-$_emailVerified = (int) $user->email_verify === User::EMAIL_VERIFY;
 $_alreadyVerified = (int) $user->sms_verified === User::SMS_VERIFY && (string) $user->tel_no !== '';
-$_canSend = $available && $_emailVerified;
+$_canSend = $available;
 $_single = $_layout === 'single';
 $_p = $_single ? 'auth-sl-' : 'auth-';
 $_footer = $_single ? 'auth-sl-footer-text' : 'auth-footer';
@@ -36,8 +38,6 @@ $_footer = $_single ? 'auth-sl-footer-text' : 'auth-footer';
 <?= $this->render('_flash') ?>
 <?php if (!$available) : ?>
     <div class="alert alert-warning py-2 mb-2 small"><?= Html::encode(Module::t('SMS verification is not available.')) ?></div>
-<?php elseif (!$_emailVerified) : ?>
-    <div class="alert alert-warning py-2 mb-2 small"><?= Html::encode(Module::t('Email must be verified before phone verification.')) ?></div>
 <?php endif; ?>
 <?php if ($_alreadyVerified) : ?>
     <div class="alert alert-info py-2 mb-2 small">
@@ -59,6 +59,28 @@ $_footer = $_single ? 'auth-sl-footer-text' : 'auth-footer';
     ]) ?>
     <div class="form-text small text-muted auth-sms-hint"><?= Html::encode(Module::t('Use the international format, e.g. +905551234567')) ?></div>
 </div>
+<?php if ($identityConfirmed) : ?>
+    <div class="alert alert-info py-2 mb-2 small"><?= Html::encode(Module::t('Your identity is confirmed. No password is needed.')) ?></div>
+<?php else : ?>
+<div class="<?= $_p ?>field mb-2">
+    <label class="<?= $_p ?>label" for="password"><?= Html::encode(Module::t('Password')) ?></label>
+    <?= Html::passwordInput('password', '', [
+        'id' => 'password',
+        'class' => $_p . 'input',
+        'autocomplete' => 'current-password',
+        'required' => true,
+    ]) ?>
+    <?php if ($provider !== null) : ?>
+        <div class="form-text small">
+            <?= Html::a(
+                Html::encode(Module::t('No password? Confirm with {provider}', ['provider' => OAuthLink::label($provider)])),
+                ['/auth/default/confirm-identity', 'provider' => $provider],
+                ['class' => $_p . 'link']
+            ) ?>
+        </div>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
 <?= Html::submitButton(Module::t('Send Verification Code'), [
     'class' => $_single
         ? 'btn bg-white border border-2 border-success text-dark fw-bold w-100 mb-2 auth-sms-submit'
