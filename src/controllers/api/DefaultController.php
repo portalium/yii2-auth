@@ -119,9 +119,8 @@ class DefaultController extends Controller
         'sms_verified' => 'integer? - Only when verified',
     ];
 
-    private const DOC_PROVIDER_PROOF = 'Accounts opened with Google or Apple, which have no known password, may send `provider` '
-        . '(that same one) and a fresh `id_token` of that identity instead: signed in again within the last 10 minutes. An identity '
-        . 'linked later does not count.';
+    private const DOC_PROVIDER_PROOF = 'Accounts with a linked Google or Apple identity, however they were opened, may send `provider` '
+        . '(the linked one) and a fresh `id_token` of that identity instead of the password: signed in again within the last 10 minutes.';
 
     private const DOC_IDENTITY_REFUSED = 'Wrong password (`invalid_password`), or the token is not a fresh one of the linked identity '
         . '(`identity_not_confirmed`).';
@@ -508,8 +507,10 @@ class DefaultController extends Controller
         'created_at' => 'string', 'updated_at' => 'string',
         'tel_no' => 'string? - E.164 phone number', 'sms_verified' => 'integer - 10 = the phone number was confirmed by SMS, 20 = not confirmed',
         'linked_providers' => 'array - Linked sign-in providers (`google`, `apple`); with `apple`, account deletion asks Apple for a fresh code',
-        'confirm_provider' => 'enum:google,apple? - The provider a phone/email change accepts instead of the password (the one the '
-            . 'account was opened with); null: the password is asked',
+        'confirm_provider' => 'enum:google,apple? - The provider a phone/email change accepts instead of the password (a linked '
+            . 'one, Google first); null: the password is asked',
+        'confirm_providers' => 'array - Every provider a phone/email change or account deletion accepts instead of the password '
+            . '(linked and enabled: `google`, `apple`); empty: the password is asked',
     ]])]
     public function actionProfile()
     {
@@ -537,6 +538,7 @@ class DefaultController extends Controller
                 'sms_verified' => (int) $user->sms_verified,
                 'linked_providers' => array_keys(OAuthLink::identities((int) $user->id_user)),
                 'confirm_provider' => IdentityConfirmation::provider((int) $user->id_user),
+                'confirm_providers' => IdentityConfirmation::providers((int) $user->id_user),
             ]
         ];
     }
@@ -558,7 +560,7 @@ class DefaultController extends Controller
             'tel_no' => 'string - E.164 phone number, e.g. +905551234567',
             'password' => 'string? - The account password; or send provider and id_token',
             'provider' => 'enum:google,apple? - With id_token, instead of password',
-            'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity the account was opened with',
+            'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
         ],
         required: ['tel_no'],
     )]
@@ -630,7 +632,7 @@ class DefaultController extends Controller
         'email' => 'string - The new email address',
         'password' => 'string? - The account password; or send provider and id_token',
         'provider' => 'enum:google,apple? - With id_token, instead of password',
-        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity the account was opened with',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
     ], required: ['email'])]
     #[Doc\Response(200, 'Code sent to the new address.', fields: self::DOC_EMAIL_CHANGE)]
     #[Doc\Response(400, 'Neither password nor provider token sent (`password_required`).', fields: self::DOC_EMAIL_CHANGE)]
@@ -780,7 +782,7 @@ class DefaultController extends Controller
         description: 'Signed in (Bearer). Permanently closes the account: name, email, phone, sign-in methods, sessions, workspace '
             . 'memberships and roles are deleted and the access token stops working; this cannot be undone. Apps, datasets and other work '
             . 'the user created in workspaces are not deleted. Ask the user to confirm first and send `confirm: true`, together with a proof '
-            . 'of identity: `password`, or (accounts opened with Google/Apple) `provider` and a fresh `id_token` as in the phone '
+            . 'of identity: `password`, or (accounts with a linked Google/Apple) `provider` and a fresh `id_token` as in the phone '
             . 'change. If the user '
             . 'owns a workspace that has other members the answer is 422 with the reason and nothing changes. If Apple is linked, also send '
             . 'the `authorizationCode` of the fresh Sign in with Apple as `apple_authorization_code` (valid for about 5 minutes): the '
@@ -791,7 +793,7 @@ class DefaultController extends Controller
         'confirm' => 'boolean - Must be true',
         'password' => 'string? - The account password; or send provider and id_token',
         'provider' => 'enum:google,apple? - With id_token, instead of password',
-        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity the account was opened with',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
         'apple_authorization_code' => 'string? - Fresh authorization code from Sign in with Apple; only when Apple is linked',
     ], required: ['confirm'])]
     #[Doc\Response(200, 'Account deleted.', fields: [
