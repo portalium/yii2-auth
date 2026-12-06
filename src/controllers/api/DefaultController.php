@@ -14,8 +14,6 @@ use portalium\auth\models\SignupForm;
 use portalium\user\models\User;
 use portalium\user\components\UserDeleter;
 use portalium\user\components\UserDeleteException;
-use portalium\auth\components\OAuthClient;
-use portalium\auth\components\AppleJWTHelper;
 use portalium\auth\components\AppleTokenRevoker;
 use portalium\auth\components\ProviderAccount;
 use portalium\auth\components\LoginThrottle;
@@ -27,6 +25,7 @@ use portalium\auth\components\OAuthAccount;
 use portalium\auth\components\OAuthLink;
 use portalium\auth\components\RegistrationRequirements;
 use portalium\auth\components\EmailChangeService;
+use portalium\auth\components\IdentityConfirmation;
 use portalium\auth\components\SmsVerificationService;
 use portalium\auth\components\SignupVerificationService;
 use portalium\auth\Module;
@@ -120,10 +119,17 @@ class DefaultController extends Controller
         'sms_verified' => 'integer? - Only when verified',
     ];
 
+    private const DOC_PROVIDER_PROOF = 'Accounts opened with Google or Apple, which have no known password, may send `provider` '
+        . '(that same one) and a fresh `id_token` of that identity instead: signed in again within the last 10 minutes. An identity '
+        . 'linked later does not count.';
+
+    private const DOC_IDENTITY_REFUSED = 'Wrong password (`invalid_password`), or the token is not a fresh one of the linked identity '
+        . '(`identity_not_confirmed`).';
+
     private const DOC_EMAIL_CHANGE = [
         'success' => 'boolean',
         'status' => 'enum:pending,verified? - On success',
-        'error' => 'string? - On failure: invalid_email, password_required, invalid_password, same_email, email_unavailable, '
+        'error' => 'string? - On failure: invalid_email, password_required, invalid_password, identity_not_confirmed, same_email, email_unavailable, '
             . 'resend_too_soon, send_rate_limited, too_many_attempts, email_not_sent, code_not_found, code_expired, invalid_code',
         'message' => 'string - In the user\'s language; can be shown as is',
         'retry_after' => 'integer? - Seconds to wait before the next try',
@@ -502,6 +508,8 @@ class DefaultController extends Controller
         'created_at' => 'string', 'updated_at' => 'string',
         'tel_no' => 'string? - E.164 phone number', 'sms_verified' => 'integer - 10 = the phone number was confirmed by SMS, 20 = not confirmed',
         'linked_providers' => 'array - Linked sign-in providers (`google`, `apple`); with `apple`, account deletion asks Apple for a fresh code',
+        'confirm_provider' => 'enum:google,apple? - The provider a phone/email change accepts instead of the password (the one the '
+            . 'account was opened with); null: the password is asked',
     ]])]
     public function actionProfile()
     {
@@ -528,6 +536,7 @@ class DefaultController extends Controller
                 'tel_no' => $user->tel_no,
                 'sms_verified' => (int) $user->sms_verified,
                 'linked_providers' => array_keys(OAuthLink::identities((int) $user->id_user)),
+                'confirm_provider' => IdentityConfirmation::provider((int) $user->id_user),
             ]
         ];
     }
@@ -540,17 +549,22 @@ class DefaultController extends Controller
     #[Doc\Operation(
         summary: 'Send an SMS verification code',
         description: 'Signed in (Bearer). Adds or changes the phone number: the account password is required, then a 6-digit code '
-            . 'valid for 5 minutes goes to `tel_no`. A wrong password counts as a wrong code (5 lock for 15 minutes). Google/Apple '
-            . 'accounts have no known password; they set one with password reset first. The same answer is returned when the number '
-            . 'belongs to another account (no SMS is sent then). Off unless the administrator enables SMS (`sms_disabled`).',
+            . 'valid for 5 minutes goes to `tel_no`. A wrong password counts as a wrong code (5 lock for 15 minutes). '
+            . self::DOC_PROVIDER_PROOF . ' The same answer is returned when the number belongs to another account (no '
+            . 'SMS is sent then). Off unless the administrator enables SMS (`sms_disabled`).',
     )]
     #[Doc\Body(
-        fields: ['tel_no' => 'string - E.164 phone number, e.g. +905551234567', 'password' => 'string - The account password'],
-        required: ['tel_no', 'password'],
+        fields: [
+            'tel_no' => 'string - E.164 phone number, e.g. +905551234567',
+            'password' => 'string? - The account password; or send provider and id_token',
+            'provider' => 'enum:google,apple? - With id_token, instead of password',
+            'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity the account was opened with',
+        ],
+        required: ['tel_no'],
     )]
     #[Doc\Response(200, 'Code sent, delivery uncertain, or the number is already verified.', fields: self::DOC_SMS_RESULT)]
-    #[Doc\Response(400, 'tel_no or password missing.', fields: self::DOC_SMS_RESULT)]
-    #[Doc\Response(403, 'Wrong password (`invalid_password`).', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(400, 'tel_no missing, or neither password nor provider token sent (`password_required`).', fields: self::DOC_SMS_RESULT)]
+    #[Doc\Response(403, self::DOC_IDENTITY_REFUSED, fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(422, 'Invalid phone number.', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(429, 'Wait before the next code, hourly limit reached or locked after wrong codes.', fields: self::DOC_SMS_RESULT)]
     #[Doc\Response(503, 'SMS is disabled or the message could not be sent.', fields: self::DOC_SMS_RESULT)]
@@ -566,7 +580,9 @@ class DefaultController extends Controller
             ];
         }
 
-        return $this->smsResult((new SmsVerificationService())->requestCode(trim($telNo), Yii::$app->request->getBodyParam('password')));
+        return $this->contactChange(static function ($password, bool $confirmed) use ($telNo) {
+            return (new SmsVerificationService())->requestCode(trim($telNo), $password, $confirmed);
+        });
     }
 
     /**
@@ -608,20 +624,27 @@ class DefaultController extends Controller
         summary: 'Request an email change',
         description: 'Signed in (Bearer). The account password and the new address are required; a 6-digit code valid for 5 minutes '
             . 'goes to the new address. The email does not change until the code is confirmed. A wrong password counts as a wrong '
-            . 'code (5 lock for 15 minutes). Google/Apple accounts have no known password; they set one with password reset first.',
+            . 'code (5 lock for 15 minutes). ' . self::DOC_PROVIDER_PROOF,
     )]
-    #[Doc\Body(fields: ['email' => 'string - The new email address', 'password' => 'string - The account password'], required: ['email', 'password'])]
+    #[Doc\Body(fields: [
+        'email' => 'string - The new email address',
+        'password' => 'string? - The account password; or send provider and id_token',
+        'provider' => 'enum:google,apple? - With id_token, instead of password',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity the account was opened with',
+    ], required: ['email'])]
     #[Doc\Response(200, 'Code sent to the new address.', fields: self::DOC_EMAIL_CHANGE)]
-    #[Doc\Response(400, 'password missing.', fields: self::DOC_EMAIL_CHANGE)]
-    #[Doc\Response(403, 'Wrong password (`invalid_password`).', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(400, 'Neither password nor provider token sent (`password_required`).', fields: self::DOC_EMAIL_CHANGE)]
+    #[Doc\Response(403, self::DOC_IDENTITY_REFUSED, fields: self::DOC_EMAIL_CHANGE)]
     #[Doc\Response(422, 'Invalid address, the current address, or an address of another account.', fields: self::DOC_EMAIL_CHANGE)]
     #[Doc\Response(429, 'Too soon, hourly limit reached or locked after wrong attempts.', fields: self::DOC_EMAIL_CHANGE)]
     #[Doc\Response(503, 'The email could not be sent.', fields: self::DOC_EMAIL_CHANGE)]
     public function actionRequestEmailChange()
     {
-        $request = Yii::$app->request;
+        $email = Yii::$app->request->getBodyParam('email');
 
-        return $this->smsResult((new EmailChangeService())->requestCode($request->getBodyParam('email'), $request->getBodyParam('password')));
+        return $this->contactChange(static function ($password, bool $confirmed) use ($email) {
+            return (new EmailChangeService())->requestCode($email, $password, $confirmed);
+        });
     }
 
     /**
@@ -757,7 +780,8 @@ class DefaultController extends Controller
         description: 'Signed in (Bearer). Permanently closes the account: name, email, phone, sign-in methods, sessions, workspace '
             . 'memberships and roles are deleted and the access token stops working; this cannot be undone. Apps, datasets and other work '
             . 'the user created in workspaces are not deleted. Ask the user to confirm first and send `confirm: true`, together with a proof '
-            . 'of identity: `password`, or `provider` and a fresh `id_token` of a Google/Apple identity linked to the account. If the user '
+            . 'of identity: `password`, or (accounts opened with Google/Apple) `provider` and a fresh `id_token` as in the phone '
+            . 'change. If the user '
             . 'owns a workspace that has other members the answer is 422 with the reason and nothing changes. If Apple is linked, also send '
             . 'the `authorizationCode` of the fresh Sign in with Apple as `apple_authorization_code` (valid for about 5 minutes): the '
             . 'app\'s Apple tokens are then revoked, as Apple requires. A failed revoke does not stop the deletion; `apple_revoked` '
@@ -767,7 +791,7 @@ class DefaultController extends Controller
         'confirm' => 'boolean - Must be true',
         'password' => 'string? - The account password; or send provider and id_token',
         'provider' => 'enum:google,apple? - With id_token, instead of password',
-        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity linked to the account',
+        'id_token' => 'string? - Fresh Google ID token or Apple identity token of the identity the account was opened with',
         'apple_authorization_code' => 'string? - Fresh authorization code from Sign in with Apple; only when Apple is linked',
     ], required: ['confirm'])]
     #[Doc\Response(200, 'Account deleted.', fields: [
@@ -843,27 +867,50 @@ class DefaultController extends Controller
      */
     private function identityConfirmed(User $user): bool
     {
-        $request = Yii::$app->request;
-        $password = (string) $request->getBodyParam('password', '');
+        $password = (string) Yii::$app->request->getBodyParam('password', '');
         if ($password !== '') {
             return $this->passwordConfirmed($user, $password);
         }
 
+        return $this->providerConfirmed($user) === true;
+    }
+
+    // null when no Google/Apple proof was sent: the service then asks for the password as before.
+    private function providerConfirmed(User $user): ?bool
+    {
+        $request = Yii::$app->request;
         $provider = (string) $request->getBodyParam('provider', '');
         $idToken = (string) $request->getBodyParam('id_token', '');
-        if (!in_array($provider, [OAuthLink::GOOGLE, OAuthLink::APPLE], true) || $idToken === '') {
-            return false;
+        if ($provider === '' && $idToken === '') {
+            return null;
         }
-        try {
-            $userData = $provider === OAuthLink::GOOGLE ? $this->verifyGoogleIdToken($idToken) : $this->processAppleIdToken($idToken, null, false);
-        } catch (\Throwable $e) {
-            Yii::error('Account delete identity check failed: ' . $e->getMessage(), 'oauth');
-            $userData = false;
-        }
-        $identity = $userData ? OAuthLink::identityOf($userData) : null;
-        $linked = OAuthLink::identities((int) $user->id_user)[$provider]['provider_id'] ?? null;
 
-        return $identity !== null && $identity[0] === $provider && $linked !== null && hash_equals((string) $linked, $identity[1]);
+        return IdentityConfirmation::byProviderToken($user, $provider, $idToken);
+    }
+
+    /**
+     * A password still goes to the service, which counts wrong ones; only without it does a Google/Apple proof count.
+     *
+     * @param callable $request function ($password, bool $confirmed): array
+     */
+    private function contactChange(callable $request): array
+    {
+        $user = Yii::$app->user->identity;
+        $password = Yii::$app->request->getBodyParam('password');
+        if (is_string($password) && $password !== '') {
+            return $this->smsResult($request($password, false));
+        }
+        $confirmed = $this->providerConfirmed($user);
+        if ($confirmed === false) {
+            Yii::$app->response->statusCode = 403;
+            return [
+                'success' => false,
+                'error' => 'identity_not_confirmed',
+                'message' => Module::t('Sign in with Google or Apple again to confirm it is you.'),
+            ];
+        }
+
+        return $this->smsResult($request($password, $confirmed === true));
     }
 
     /**
@@ -975,53 +1022,12 @@ class DefaultController extends Controller
      */
     private function verifyGoogleIdToken(string $idToken)
     {
-        $client = Yii::createObject([
-            'class' => OAuthClient::class,
-            'clientId' => Yii::$app->setting->getValue('auth::googleClientId'),
-            'clientIds' => [
-                Yii::$app->setting->getValue('auth::googleClientId'),
-                'xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxx.apps.googleusercontent.com'
-            ],
-            'provider' => 'google',
-        ]);
-
-        return $client->verifyIdToken($idToken);
+        return IdentityConfirmation::googleUserData($idToken);
     }
 
     private function processAppleIdToken($idToken, $userParam = null, bool $requireEmail = true)
     {
-        $appleHelper = Yii::createObject([
-            'class' => AppleJWTHelper::class,
-            'teamId' => Yii::$app->setting->getValue('auth::appleTeamId'),
-            'keyId' => Yii::$app->setting->getValue('auth::appleKeyId'),
-            'clientId' => Yii::$app->setting->getValue('auth::appleClientId'),
-        ]);
-
-        $tokenData = $appleHelper->decodeIdToken($idToken);
-        if (!$tokenData || empty($tokenData['sub']) || ($requireEmail && empty($tokenData['email']))) {
-            return false;
-        }
-
-        $userData = [
-            'apple_id' => $tokenData['sub'],
-            'email' => $tokenData['email'] ?? '',
-            'email_verified' => $tokenData['email_verified'] ?? false,
-            'name' => '',
-            'given_name' => '',
-            'family_name' => '',
-            'picture' => '',
-        ];
-
-        if ($userParam) {
-            $user = is_string($userParam) ? json_decode($userParam, true) : $userParam;
-            if (isset($user['name'])) {
-                $userData['given_name'] = $user['name']['firstName'] ?? '';
-                $userData['family_name'] = $user['name']['lastName'] ?? '';
-                $userData['name'] = trim($userData['given_name'] . ' ' . $userData['family_name']);
-            }
-        }
-
-        return $userData;
+        return IdentityConfirmation::appleUserData($idToken, $userParam, $requireEmail);
     }
 
     /**
